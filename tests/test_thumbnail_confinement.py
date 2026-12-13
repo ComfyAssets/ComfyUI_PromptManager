@@ -349,6 +349,24 @@ class TestWritersRefuseOtherFolders(TempCase):
                 files._confined(os.path.join(src, "thumbnails", "x"), linked)
             )
 
+    def test_copy_times_are_set_where_utime_cannot_skip_links(self):
+        # Windows: os.utime has no follow_symlinks=False (7aacbf40 failed
+        # every move there); the temp must then be a plain file.
+        temp = os.path.join(self.root, "t.tmp")
+        Path(temp).write_bytes(b"x")
+        with patch.object(os, "supports_follow_symlinks", set()):
+            files._set_mtime(temp, 2_000_000_000)
+            self.assertEqual(os.stat(temp).st_mtime_ns, 2_000_000_000)
+            if hasattr(os, "symlink"):
+                link = os.path.join(self.root, "l.tmp")
+                try:
+                    os.symlink(temp, link)
+                except OSError:
+                    return
+                with self.assertRaises(files.CopyFailed):
+                    files._set_mtime(link, 4_000_000_000)
+                self.assertEqual(os.stat(temp).st_mtime_ns, 2_000_000_000)
+
     def test_copy_temporaries_are_new_files_never_written_through_a_link(self):
         folder = os.path.join(self.root, "thumbs")
         os.mkdir(folder)

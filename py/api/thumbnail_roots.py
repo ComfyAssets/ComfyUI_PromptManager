@@ -182,7 +182,7 @@ def load_roots(environ=None):
             continue
         problem = _root_problem(entry)
         if problem is not None:
-            logger.warning(f"Ignoring {ROOTS_ENV} entry {entry!r}: {problem}")
+            logger.warning(f'Ignoring {ROOTS_ENV} entry "{entry}": {problem}')
             continue
         resolved = os.path.realpath(entry)
         root = Root(root_id(resolved), resolved, os.path.abspath(entry))

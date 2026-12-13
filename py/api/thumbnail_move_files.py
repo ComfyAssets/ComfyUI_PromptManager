@@ -318,7 +318,7 @@ def copy_one(source, destination, size, mtime_ns, created, *, within, long_paths
         _copy_exclusive(source, temp)
         if os.stat(temp, follow_symlinks=False).st_size != size:
             raise CopyFailed("The copy did not match; made again on view")
-        os.utime(temp, ns=(wanted, wanted), follow_symlinks=_UTIME_NOFOLLOW)
+        _set_mtime(temp, wanted)
         # Checked again just before the rename: the folder is still allowed,
         # the destination still inside it and the temp still our file.
         if not _confined(destination, within) or preview_location.is_link_like(temp):
@@ -340,9 +340,16 @@ def copy_one(source, destination, size, mtime_ns, created, *, within, long_paths
     return "moved"
 
 
-# os.utime cannot skip links everywhere (Windows): there the temp, made with
-# O_EXCL just before, is checked as a regular file instead.
-_UTIME_NOFOLLOW = os.utime in os.supports_follow_symlinks
+def _set_mtime(temp, wanted):
+    """Set the temp copy's times without following a link: where
+    ``os.utime`` cannot skip links (Windows), the temp, made with O_EXCL just
+    before, must still be a regular file and not a link."""
+    if os.utime in os.supports_follow_symlinks:
+        os.utime(temp, ns=(wanted, wanted), follow_symlinks=False)
+        return
+    if preview_location.is_link_like(temp):
+        raise CopyFailed("Outside the thumbnail folder; left as it is")
+    os.utime(temp, ns=(wanted, wanted))
 
 
 def _copy_exclusive(source, temp):
