@@ -251,8 +251,7 @@ class ThumbnailMoveMixin:
             job.log_line(
                 f"The old thumbnail folder {plan.old.path} was left as it is: it "
                 "is not an allowed thumbnail folder. Its thumbnails are made "
-                "again when viewed; remove the folder yourself when you no "
-                "longer need it."
+                "again when viewed."
             )
         moved = job.counters.get("moved", 0) + job.counters.get("skipped", 0)
         errors = job.counters.get("errors", 0)

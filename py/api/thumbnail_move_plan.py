@@ -171,6 +171,17 @@ def _existing_real(path, base=None):
     return current
 
 
+def _existing_marker(folder):
+    """The marker of an allowed *folder* that exists, else None (a linked
+    or unreadable marker is None: the later checks refuse it)."""
+    try:
+        if not os.path.isdir(folder):
+            return None
+        return preview_location.read_marker(folder)
+    except (OSError, ValueError):
+        return None
+
+
 def _same_store_as_rejected(old, target_marker):
     """Whether the allowed target holds the marker of the folder setting in
     force that was rejected (#685 round 4): the same store under another
@@ -382,6 +393,10 @@ class ThumbnailMovePlanMixin:
 
             if not resolved:
                 return "location-not-allowed"
+            # The rejected setting's own store under another spelling is
+            # found by its marker id before anything writes there (review 4).
+            if _same_store_as_rejected(old, _existing_marker(built)):
+                return "location-same"
             context = self._thumbnail_location_context()
             code = preview_location.location_problem(
                 built, purpose="move", context=context

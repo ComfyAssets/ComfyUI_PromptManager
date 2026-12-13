@@ -531,8 +531,10 @@ class TestHostileMarker(FolderModeCase):
         victim = outside / ".v_thumb.part-1-1.webp"
         victim.write_bytes(b"keep me")
         os.utime(victim, (1, 1))
+        # One key folder for the whole test (#685 review 4).
+        key_folder = self.key_folder()
         try:
-            (self.key_folder() / "sub").symlink_to(outside, target_is_directory=True)
+            (key_folder / "sub").symlink_to(outside, target_is_directory=True)
         except OSError:
             self.skipTest("symlinks not permitted")
         real_walk = os.walk
@@ -544,7 +546,7 @@ class TestHostileMarker(FolderModeCase):
 
         with patch.object(thumbnail_encode.os, "walk", windows_walk):
             self.assertEqual(self.api.sweep_thumbnail_temps(), 0)
-            thumbnail_encode.sweep_stray_temps(self.key_folder(), min_age=0)
+            thumbnail_encode.sweep_stray_temps(key_folder, min_age=0)
             resp = await self.client.post("/prompt_manager/images/clear-thumbnails")
         self.assertEqual(resp.status, 200, await resp.text())
         self.assertEqual(victim.read_bytes(), b"keep me")

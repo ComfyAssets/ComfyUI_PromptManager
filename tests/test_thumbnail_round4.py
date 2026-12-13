@@ -32,12 +32,12 @@ from py.config import PromptManagerConfig  # noqa: E402
 try:
     from tests.test_api_images import make_png
     from tests.test_thumbnail_move import START, MoveCase
-    from tests.test_thumbnail_rejected_folder import PathSpy
+    from tests.test_thumbnail_rejected_folder import LegacyCase, PathSpy
     from tests.thumbnail_roots_fixture import allow_thumbnail_parents
 except ImportError:  # discovered with tests/ as the top-level directory
     from test_api_images import make_png
     from test_thumbnail_move import START, MoveCase
-    from test_thumbnail_rejected_folder import PathSpy
+    from test_thumbnail_rejected_folder import LegacyCase, PathSpy
     from thumbnail_roots_fixture import allow_thumbnail_parents
 
 needs_symlinks = unittest.skipUnless(hasattr(os, "symlink"), "needs symlinks")
@@ -404,11 +404,20 @@ class TestTheSameStoreUnderAnotherSpelling(MoveCase):
             location = self.api.start_preview_location()
         self.assertEqual(location.problem, "not-allowed")
         marker = (actual / "thumbs" / pl.MARKER_NAME).read_bytes()
-        with PathSpy(alias) as spy:
+        probes = []
+        real_probe = pl._probe_write
+        with (
+            PathSpy(alias) as spy,
+            patch.object(
+                pl, "_probe_write", lambda p: probes.append(p) or real_probe(p)
+            ),
+        ):
             status, body = await self.plan(self.at(actual / "thumbs"))
         self.assertEqual((status, body["code"]), (400, "location-same"))
         self.assertEqual(spy.calls, [])
         self.assertEqual((actual / "thumbs" / pl.MARKER_NAME).read_bytes(), marker)
+        # Review 4: the ids are compared before the write probe runs.
+        self.assertEqual(probes, [])
 
 
 DEVICE_NAMES = ("CONIN$", "conout$", "NUL .txt", "COM1 .jpg", "aux  .x", "LPT\u00b9 .a")
@@ -505,6 +514,19 @@ class TestLibraryMoveNamesTheDefaultThumbnailFolder(MoveCase):
             {"mode": "folder", "path": str(self.folder), "id": "x"}, check=False
         )
         self.assertFalse(library_location._thumbnail_folder_is_default())
+
+
+class TestTheCompletionLogGivesNoRemovalAdvice(LegacyCase):
+    """Review 4: leaving a rejected folder never advises removing it (it
+    may be the folder moved to under another spelling)."""
+
+    async def test_moving_away_from_a_rejected_folder(self):
+        self.use_legacy()
+        _plan, job = await self.move({"mode": "source"})
+        self.assertEqual(job.state, "finished", job.log)
+        text = " ".join(str(line) for line in job.log)
+        self.assertIn("left as it is", text)
+        self.assertNotIn("remove the folder", text)
 
 
 if __name__ == "__main__":
