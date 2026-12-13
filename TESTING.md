@@ -6125,7 +6125,12 @@ anywhere else. The setting is `thumbnails.location` in config.json, and only the
   move's admission (`JobRegistry.hold`, kind `thumbnails`, `guarded`) from their first check through
   publication: a move or another folder action meanwhile is refused `409 busy`, never queued. Their commit takes
   the setting they checked and, under the config lock, refuses one that is no longer stored
-  (`location-changed`) before changing its id, keeping the stored cleanup list. Tests:
+  (`location-changed`) before changing its id, keeping the stored cleanup list; the stored and checked locations
+  are compared as the parser spells them, so a trailing or repeated separator is the same folder (review 7). The
+  turn ends when the worker has finished, also when the handler is cancelled (a worker cannot be stopped). From
+  the package's import (`use_preview_location`) until the startup thread's `start_preview_location` has put the
+  configured location in force, a move start and both folder actions answer `409 busy` and the startup hook's
+  finishing job waits, so the startup's publication never lands over a move (review 7). Tests:
   `tests/test_thumbnail_kept_folder.py`.
 
   Review round 2 (#685):

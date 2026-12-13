@@ -110,18 +110,8 @@ class ThumbnailMoveMixin:
     def start_thumbnail_move(self, body):
         """Start the move job (sync, on the loop); raises JobBusy. Returns
         the job or a refusal response."""
-        if not self._move_recovered:
-            blocker = self._jobs.active(THUMBNAILS_JOB_KIND)
-            return web.json_response(
-                {
-                    "success": False,
-                    "code": "busy",
-                    "error": "Prompt Manager is still checking an earlier move. "
-                    "Try again in a moment.",
-                    "running": None if blocker is None else {"id": blocker.id},
-                },
-                status=409,
-            )
+        if not self._move_recovered or self._location_pending:
+            return self._startup_busy()
         taken = self._take_move_plan(body)
         if isinstance(taken, tuple):
             return _start_refusal(*taken)

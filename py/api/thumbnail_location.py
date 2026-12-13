@@ -103,6 +103,9 @@ class ThumbnailLocationMixin:
         written to the sources meanwhile. No filesystem access."""
         from ..config import PromptManagerConfig
 
+        # No move or folder action until the startup thread put it in force
+        # (review 7 B1; ``start_preview_location`` ends this).
+        self._location_pending = True
         try:
             # Text only: the allowed-folder rule and every check that looks
             # at the folder run later, off the import (#685).
@@ -118,7 +121,14 @@ class ThumbnailLocationMixin:
     def start_preview_location(self):
         """Parse and check the configured location once (startup thread);
         the probe takes over. Never raises; a check that fails leaves a
-        folder location unavailable (``invalid``), never the sources."""
+        folder location unavailable (``invalid``), never the sources. Moves
+        and folder actions are admitted once it has returned (review 7)."""
+        try:
+            return self._start_preview_location()
+        finally:
+            self._location_pending = False
+
+    def _start_preview_location(self):
         from ..config import PromptManagerConfig
 
         thumbnail_roots.roots()  # read (and logged) here, off the server loop

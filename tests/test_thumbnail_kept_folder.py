@@ -24,6 +24,7 @@ sys.modules.setdefault("server", MagicMock())
 from py.api import preview_location as pl  # noqa: E402
 from py.api import preview_store, thumbnail_roots  # noqa: E402
 from py.api import thumbnail_move_files as files  # noqa: E402
+from py.config import PromptManagerConfig  # noqa: E402
 
 try:
     from tests.test_api_images import make_png
@@ -45,6 +46,10 @@ class KeptCase(LegacyCase):
     def start(self):
         with patch.object(preview_store._probe, "start"):
             return self.use_legacy()
+
+    async def wait_for(self, event):
+        loop = asyncio.get_running_loop()
+        self.assertTrue(await loop.run_in_executor(None, event.wait, WAIT))
 
 
 class TestAKeptLocalFolderKeepsWorking(KeptCase):
@@ -329,10 +334,6 @@ class TestFolderActionsAndMovesTakeTurns(KeptCase):
         self.addCleanup(release.set)
         return entered, release
 
-    async def wait_for(self, event):
-        loop = asyncio.get_running_loop()
-        self.assertTrue(await loop.run_in_executor(None, event.wait, WAIT))
-
     def assert_in_force(self, folder, marker_id, *, kept):
         stored = self.config()["thumbnails"]["location"]
         setting = preview_store.setting()
@@ -402,6 +403,74 @@ class TestFolderActionsAndMovesTakeTurns(KeptCase):
         await self.move_first(RECREATE)
         self.assertFalse(self.legacy.exists())
 
+    async def test_an_unchanged_spelling_variant_is_not_stale(self):
+        """Review 7: a stored folder with a trailing or a repeated separator
+        is the same location as the parsed one (Recreate and Use this folder
+        both save their id)."""
+        legacy = str(self.legacy)
+        head, tail = os.path.split(legacy)
+        for spelling in (legacy + os.sep, head + os.sep + os.sep + tail):
+            with self.subTest(spelling=spelling):
+                self.value = dict(self.value, path=spelling)
+                self.start()
+                resp = await self.post(ADOPT)
+                self.assertEqual(resp.status, 200, await resp.text())
+                self.assertEqual(
+                    self.config()["thumbnails"]["location"]["id"], self.old_id
+                )
+                self.make_missing()
+                resp = await self.post(RECREATE)
+                self.assertEqual(resp.status, 200, await resp.text())
+                new_id = pl.read_marker(legacy)["id"]
+                self.assertNotEqual(new_id, self.old_id)
+                self.assertEqual(self.config()["thumbnails"]["location"]["id"], new_id)
+                self.assertEqual(preview_store.setting().id, new_id)
+                self.value = dict(self.value, id=new_id)
+                self.old_id = new_id
+
+    async def cancelled_while(self, paused_name, action_name):
+        """Review 7 B2: cancel the handler's await while its worker is paused
+        at *paused_name*; the turn is held until the worker exits."""
+        status, plan = await self.plan({"mode": "folder", "root": "default"})
+        self.assertEqual(status, 200, plan)
+        entered, release = self.paused(paused_name)
+        task = asyncio.ensure_future(
+            self.api._folder_action("Folder action", getattr(self.api, action_name))
+        )
+        await self.wait_for(entered)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        status, body = await self.plan({"mode": "folder", "root": "default"})
+        self.assertEqual((status, body["code"]), (409, "busy"))
+        resp = await self.post(
+            START, {"mode": "move", "token": plan["token"], "confirmed": True}
+        )
+        self.assertEqual((resp.status, (await resp.json())["code"]), (409, "busy"))
+        release.set()
+        for _ in range(int(WAIT / 0.01)):
+            if self.api._jobs.active("thumbnails") is None:
+                break
+            await asyncio.sleep(0.01)
+        self.assertIsNone(self.api._jobs.active("thumbnails"))
+        _plan, job = await self.move({"mode": "folder", "root": "default"})
+        self.assertEqual(job.state, "finished", job.log)
+        default = Path(str(pl.default_folder()))
+        self.assert_in_force(default, pl.read_marker(str(default))["id"], kept=False)
+
+    async def test_a_cancelled_recreate_holds_its_turn_before_mkdir(self):
+        self.make_missing()
+        await self.cancelled_while("_startup_rules", "_recreate_folder")
+        # The worker finished after the cancel, before the move was admitted.
+        self.assertTrue(self.legacy.is_dir())
+
+    async def test_a_cancelled_recreate_holds_its_turn_before_commit(self):
+        self.make_missing()
+        await self.cancelled_while("_commit_location_id", "_recreate_folder")
+
+    async def test_a_cancelled_adopt_holds_its_turn_before_commit(self):
+        await self.cancelled_while("_commit_location_id", "_adopt_folder")
+
     def test_a_stale_commit_is_refused_and_keeps_the_cleanup(self):
         validated = preview_store.setting()
         self.folder.mkdir()
@@ -431,6 +500,77 @@ class TestFolderActionsAndMovesTakeTurns(KeptCase):
             self.api._commit_location_id(marker_id, preview_store.setting())
         )
         self.assertEqual(self.config()["thumbnails"]["location"]["cleanup"], cleanup)
+
+
+class TestStartupPublishesBeforeMoves(KeptCase):
+    """Review 7 B1: the package's two startup paths (the startup thread and
+    the server's startup hook) admit no move or folder action until the
+    thread has put the configured location in force, so it can never
+    publish an old setting over a move that finished meanwhile."""
+
+    async def test_a_move_in_the_startup_window_is_refused_then_wins(self):
+        from py.config_store import get_config_store
+
+        PromptManagerConfig.THUMBNAIL_LOCATION = self.value
+
+        def mutate(config):
+            config["thumbnails"] = {"location": self.value}
+            return config
+
+        get_config_store().commit(mutate, expected_revision=None)
+        self.api._move_recovered = False  # as the package starts
+        self.api.use_preview_location()  # the import
+        entered, release = threading.Event(), threading.Event()
+        real = self.api._thumbnail_location_context
+
+        def paused():
+            if not entered.is_set():  # the startup thread's call only
+                entered.set()
+                release.wait(WAIT)
+            return real()
+
+        def startup():  # the package's startup thread
+            self.api.start_preview_location()
+            self.api.recover_thumbnail_move()
+
+        loop = asyncio.get_running_loop()
+        with (
+            patch.object(self.api, "_thumbnail_location_context", paused),
+            patch.object(preview_store._probe, "start"),
+        ):
+            thread = loop.run_in_executor(None, startup)
+            await self.wait_for(entered)
+            # The server's startup hook runs meanwhile.
+            finishing = asyncio.ensure_future(self.api.finish_thumbnail_move())
+            status, plan = await self.plan({"mode": "folder", "root": "default"})
+            self.assertEqual(status, 200, plan)
+            resp = await self.post(
+                START, {"mode": "move", "token": plan["token"], "confirmed": True}
+            )
+            body = await resp.json()
+            self.assertEqual((resp.status, body.get("code")), (409, "busy"), body)
+            for url in (ADOPT, RECREATE):
+                resp = await self.post(url)
+                self.assertEqual(
+                    (resp.status, (await resp.json())["code"]), (409, "busy"), url
+                )
+            release.set()
+            await thread
+            await finishing
+            self.assertEqual(preview_store.setting().path, str(self.legacy))
+            self.assertTrue(preview_store.is_kept())
+            _plan, job = await self.move({"mode": "folder", "root": "default"})
+        self.assertEqual(job.state, "finished", job.log)
+        default = Path(str(pl.default_folder()))
+        marker_id = pl.read_marker(str(default))["id"]
+        stored = self.config()["thumbnails"]["location"]
+        setting = preview_store.setting()
+        self.assertEqual((stored["path"], stored["id"]), (str(default), marker_id))
+        self.assertEqual((setting.path, setting.id), (str(default), marker_id))
+        self.assertFalse(preview_store.is_kept())
+        self.assertIsNone(pl.kept_folder(str(self.legacy)))
+        store = Path(preview_store.ensure_store(str(self.output_dir), create=True))
+        self.assertEqual(store.parent, default)
 
 
 if __name__ == "__main__":

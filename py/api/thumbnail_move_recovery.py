@@ -2,6 +2,7 @@
 (#320 Parts 3 and 4): undo an interrupted copy, finish a removal that
 waited, Recreate folder and Use this folder."""
 
+import asyncio
 import os
 import threading
 from pathlib import Path
@@ -22,11 +23,20 @@ from .thumbnail_move_plan import (
 )
 from . import thumbnail_move_plan as move_plan
 
+# How often the finishing job looks whether startup put the location in force.
+STARTUP_POLL = 0.05
+
 
 class ThumbnailMoveRecoveryMixin:
     """Startup recovery, the finishing job, Recreate and Use this folder."""
 
     _move_recover_lock = threading.Lock()
+    # Per API: True from the package's import (``use_preview_location``)
+    # until the startup thread put the configured location in force
+    # (``start_preview_location``). Meanwhile no move or folder action is
+    # admitted and the finishing job waits (review 7 B1): the startup's
+    # publication can never land over one.
+    _location_pending = False
     # Per API: set once recover_thumbnail_move has run (a move waits for it).
     _move_recovered = False
 
@@ -157,9 +167,27 @@ class ThumbnailMoveRecoveryMixin:
             return os.path.isdir(folder)
         return True
 
+    def _startup_busy(self):
+        """409 busy while startup has not finished checking an earlier move
+        or putting the configured location in force."""
+        blocker = self._jobs.active(THUMBNAILS_JOB_KIND)
+        return web.json_response(
+            {
+                "success": False,
+                "code": "busy",
+                "error": "Prompt Manager is still checking an earlier move. "
+                "Try again in a moment.",
+                "running": None if blocker is None else {"id": blocker.id},
+            },
+            status=409,
+        )
+
     async def finish_thumbnail_move(self, _app=None):
         """Startup: recover, then start "Move thumbnails (finishing)" when old
-        copies wait and every one is reachable (on the server's loop)."""
+        copies wait and every one is reachable (on the server's loop). It
+        waits for the startup thread to put the location in force first."""
+        while self._location_pending:
+            await asyncio.sleep(STARTUP_POLL)
         await self._run_in_executor(self.recover_thumbnail_move)
         cleanup = list(preview_store.setting().cleanup)
         if not cleanup:
@@ -208,6 +236,8 @@ class ThumbnailMoveRecoveryMixin:
             code = await self._folder_action(
                 "Recreate the thumbnail folder", self._recreate_folder
             )
+        except _StartupPending:
+            return self._startup_busy()
         except JobBusy as busy:
             return busy_response(busy)
         if code is not None:
@@ -238,10 +268,28 @@ class ThumbnailMoveRecoveryMixin:
     async def _folder_action(self, title, action):
         """Run *action* (blocking) holding the move's admission, from its
         first check through its publication (review 6 B1): one folder action
-        or move at a time, a second one refused with JobBusy, never queued.
-        The setting it validated goes with it to the commit."""
-        async with self._jobs.hold(THUMBNAILS_JOB_KIND, title, admission="guarded"):
-            return await self._run_in_executor(action, preview_store.setting())
+        or move at a time, a second one refused with JobBusy, never queued;
+        none before startup put the location in force.
+        The setting it validated goes with it to the commit. The turn ends
+        when the worker has finished, also when this await is cancelled
+        (review 7 B2): the worker cannot be stopped, so it keeps the turn."""
+        if self._location_pending or not self._move_recovered:
+            raise _StartupPending()
+        job = await self._jobs.hold(
+            THUMBNAILS_JOB_KIND, title, admission="guarded"
+        ).__aenter__()
+        work = asyncio.ensure_future(
+            self._run_in_executor(action, preview_store.setting())
+        )
+
+        def release(done):
+            if not job.running:
+                return
+            failed = done.cancelled() or done.exception() is not None
+            job.finish("failed" if failed else "finished")
+
+        work.add_done_callback(release)
+        return await asyncio.shield(work)
 
     def _recreate_folder(self, setting):
         if setting.mode != preview_store.FOLDER_MODE or not setting.path:
@@ -284,6 +332,8 @@ class ThumbnailMoveRecoveryMixin:
             code = await self._folder_action(
                 "Use this thumbnail folder", self._adopt_folder
             )
+        except _StartupPending:
+            return self._startup_busy()
         except JobBusy as busy:
             return busy_response(busy)
         if code is not None:
@@ -360,21 +410,28 @@ class ThumbnailMoveRecoveryMixin:
         return None
 
 
+class _StartupPending(Exception):
+    """Startup has not put the configured location in force yet."""
+
+
 class _Stale(Exception):
     """The stored location is no longer the one a folder action checked."""
 
 
 def _same_location(stored, validated):
-    """Whether the stored location (config.json) is still *validated*'s:
-    the same folder, by text, and the same marker id."""
-    if not isinstance(stored, dict) or stored.get("mode") != validated.mode:
+    """Whether the stored location (config.json) is still *validated*'s: the
+    same mode, the same folder as the parser spells it (review 7: a trailing
+    or repeated separator is the same folder) and the same marker id."""
+    if not isinstance(stored, dict):
         return False
-    path = stored.get("path")
-    if not isinstance(path, str) or not isinstance(validated.path, str):
+    parsed = preview_location.parse_location(stored)
+    if parsed.mode != validated.mode or parsed.id != validated.id:
         return False
-    if os.path.normcase(path) != os.path.normcase(validated.path):
+    if not isinstance(parsed.path, str) or not isinstance(validated.path, str):
         return False
-    return stored.get("id") == validated.id
+    return os.path.normcase(os.path.abspath(parsed.path)) == os.path.normcase(
+        os.path.abspath(validated.path)
+    )
 
 
 def _may_touch(setting):
