@@ -42,6 +42,7 @@ export const ROOTS_ENV = 'PROMPT_MANAGER_THUMBNAIL_ROOTS';
 export const ROOTS_HINT = `To keep thumbnails in another folder, list the folder that holds it in ${ROOTS_ENV} and `
     + 'restart ComfyUI.';
 const NOT_ALLOWED = 'Originals are shown and nothing is written there.';
+export const SECURITY = 'A security update limits where thumbnails may be kept.';
 const isNetworkPath = path => /^[\\/]{2}/.test(path || '');
 
 const number = value => Number(value || 0).toLocaleString('en-US');
@@ -158,11 +159,11 @@ export function noticeText(location) {
         + 'the location.';
     case 'invalid': return `The thumbnail location in config.json can’t be used. ${BACK} Change the location.`;
     case 'not-allowed': return isNetworkPath(location.path)
-        ? `${where} is a network folder, which can’t hold thumbnails. ${NOT_ALLOWED} Map the share to a drive, list a `
-            + `folder on it in ${ROOTS_ENV} and restart ComfyUI, or change the location.`
-        : `${where} is not in a folder allowed to hold thumbnails. ${NOT_ALLOWED} To keep it, list the folder that `
-            + `holds it in ${ROOTS_ENV} and restart ComfyUI; or change the location to the default folder or inside `
-            + 'each source.';
+        ? `${where} is on a network share. ${SECURITY} ${NOT_ALLOWED} Thumbnails can’t be kept on a network share: `
+            + 'change the location to the default folder or inside each source.'
+        : `${where} is not in a folder allowed to hold thumbnails. ${SECURITY} ${NOT_ALLOWED} To keep it, list the `
+            + `folder that holds it in ${ROOTS_ENV} and restart ComfyUI; or change the location to the default folder `
+            + 'or inside each source. Network shares, mapped drives included, can’t hold thumbnails.';
     default: return `${where} is being checked. ${BACK}`;
     }
 }

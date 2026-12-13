@@ -120,11 +120,14 @@ test('the notice says why the folder is unavailable', async () => {
     assert.match(noticeText({ ...FOLDER, problem: null }), /is being checked/);
     // #685: why a folder is not allowed and how to fix it, a network folder in its own words.
     const refused = noticeText({ ...FOLDER, path: 'D:\\Old\\thumbs', problem: 'not-allowed' });
-    assert.match(refused, /^D:\\Old\\thumbs is not in a folder allowed to hold thumbnails\. Originals are shown/);
+    assert.match(refused, /^D:\\Old\\thumbs is not in a folder allowed to hold thumbnails\. A security update/);
+    assert.match(refused, /A security update limits where thumbnails may be kept\./);
     assert.match(refused, /PROMPT_MANAGER_THUMBNAIL_ROOTS and restart ComfyUI; or change the location/);
+    assert.match(refused, /mapped drives included/);
     for (const path of ['\\\\nas\\share\\thumbs', '//nas/share/thumbs']) {
-        assert.match(noticeText({ ...FOLDER, path, problem: 'not-allowed' }),
-            /is a network folder, which can’t hold thumbnails\. .*Map the share to a drive/);
+        const text = noticeText({ ...FOLDER, path, problem: 'not-allowed' });
+        assert.match(text, /is on a network share\. A security update/);
+        assert.match(text, /can’t be kept on a network share: change the location/);
     }
 });
 
