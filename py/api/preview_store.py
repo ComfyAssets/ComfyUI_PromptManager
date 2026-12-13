@@ -72,6 +72,12 @@ _parsed = preview_location.ParsedLocation()
 _available = True
 # Whether the folder in force passed the allowed-folder rule (#685).
 _verified = False
+# The startup check still owed by the folder in force (#685 round 4): None
+# when none is owed, AWAITING_STARTUP until the package's startup supplies
+# its context (the import is text only), else that context, kept until its
+# full check has passed. A folder that owes one is never available.
+AWAITING_STARTUP = object()
+_startup = None
 _problem = None
 # The newest check whose answer was published.
 _published_order = 0
@@ -135,47 +141,94 @@ def configure(value, *, context=None, check=True, verify=True):
     Swapped under ``write_lock`` with a generation bump, so no write that
     started before lands.
     """
-    global _parsed, _available, _problem, _generation, _verified
+    global _parsed, _available, _problem, _generation, _verified, _startup
     parsed = not_allowed_checked(preview_location.parse_location(value))
     verified = False
+    startup = None
+    if parsed.mode == FOLDER_MODE and parsed.problem is None:
+        # Owed until its full check passed: the import has no context yet,
+        # and a check that does not finish is tried again (round 4).
+        startup = context if verify else AWAITING_STARTUP
     if parsed.mode == FOLDER_MODE and parsed.problem is None and verify:
         parsed, verified = _verify(parsed)
     problem = parsed.problem
     if not verified and problem is None and parsed.mode == FOLDER_MODE:
         problem = "unreachable" if verify else None
-        context = None  # nothing is looked at before the rule passed
-    if parsed.mode == FOLDER_MODE and problem is None and context is not None:
-        code = preview_location.location_problem(
-            parsed.path, purpose="startup", context=context
-        )
-        if code == "location-unavailable":
-            problem = "unreachable"
-        elif code is not None:
-            problem = NOT_ALLOWED if code == "location-not-allowed" else "invalid"
-            parsed = preview_location.ParsedLocation(
-                mode=FOLDER_MODE,
-                path=parsed.path,
-                id=parsed.id,
-                install=parsed.install,
-                cleanup=parsed.cleanup,
-                problem=problem,
-            )
+    elif parsed.mode == FOLDER_MODE and problem is None and context is not None:
+        parsed, problem, passed = _startup_verdict(parsed, context)
+        if passed:
+            startup = None
+    if problem not in (None, "unreachable"):
+        startup = None
     with write_lock:
         with _state_lock:
             _parsed = parsed
             _available = parsed.mode == SOURCE_MODE
             _problem = problem if parsed.mode == FOLDER_MODE else None
             _verified = verified
+            _startup = startup
             _keys.clear()
             _key_cache.clear()
         _generation += 1
     if parsed.mode == FOLDER_MODE:
-        if check and parsed.problem is None and verified:
+        if check and parsed.problem is None and verified and startup is None:
             refresh()
         _probe.start()
     else:
         _probe.stop()
     return current()
+
+
+def _startup_verdict(parsed, context, timeout=None):
+    """``(parsed, problem, passed)``: the startup rules for *parsed* (a
+    folder that passed the allowed-folder rule) against *context*. A check
+    that does not finish (no answer in time, an I/O error, the folder not
+    there) is ``unreachable`` and not passed: it is owed again. A rule that
+    fails sets the setting's problem (``not-allowed`` or ``invalid``)."""
+    try:
+        if timeout is None:
+            code = preview_location.location_problem(
+                parsed.path, purpose="startup", context=context
+            )
+        else:
+            code = preview_location._timed(
+                lambda: preview_location.location_problem(
+                    parsed.path, purpose="startup", context=context
+                ),
+                timeout,
+            )
+    except (TimeoutError, OSError):
+        return parsed, "unreachable", False
+    if code == "location-unavailable":
+        return parsed, "unreachable", False
+    if code is None:
+        return parsed, None, True
+    problem = NOT_ALLOWED if code == "location-not-allowed" else "invalid"
+    return replace(parsed, problem=problem), problem, False
+
+
+def _owed_startup(parsed):
+    """Run the startup check *parsed* still owes (the probe, a refresh);
+    True when none is owed any more. Until then it is unavailable."""
+    global _parsed, _available, _problem, _startup
+    startup = _startup
+    if startup is None:
+        return True
+    if startup is AWAITING_STARTUP:
+        return False  # the startup has not supplied its context yet
+    checked, problem, passed = _startup_verdict(
+        parsed, startup, preview_location.VALIDATION_TIMEOUT
+    )
+    with _state_lock:
+        if _parsed is not parsed or _startup is not startup:
+            return False  # the setting changed meanwhile
+        if passed:
+            _startup = None
+            return True
+        _available, _problem = False, problem
+        if checked.problem is not None:
+            _parsed, _startup = checked, None
+    return False
 
 
 def not_allowed_checked(parsed):
@@ -229,7 +282,7 @@ def refresh():
         return parsed.mode == SOURCE_MODE
     # The rule again at every check (#685): a listed root that changed, or
     # a folder turned into a link, makes the folder unavailable.
-    if not _verify_in_force(parsed):
+    if not _verify_in_force(parsed) or not _owed_startup(parsed):
         return False
     try:
         (available, problem, marker), order = _probe.ordered_check(
