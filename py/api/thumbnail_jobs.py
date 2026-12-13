@@ -50,6 +50,7 @@ from .images import (
 )
 from .job_routes import busy_response
 from .thumbnail_location import location_refusal
+from .thumbnail_move_plan import request_refusal
 from .jobs import THUMBNAIL_GROUP_NAMES, THUMBNAILS_JOB_KIND, JobBusy
 from .thumbnail_convert import CONVERT_JOB_TITLE
 from .thumbnail_encode import writer_settings
@@ -184,6 +185,9 @@ class ThumbnailJobsMixin:
             except (ValueError, UnicodeDecodeError):
                 return _invalid(_OPTIONS_ERROR)
         if isinstance(body, dict) and body.get("mode") in ("move", "prune"):
+            refused = request_refusal(request)
+            if refused is not None:
+                return refused
             return await self._start_location_job(body)
         options, error = thumbnail_options(body)
         if error:
@@ -198,7 +202,8 @@ class ThumbnailJobsMixin:
         return web.json_response({"success": True, "job": job.summary()}, status=202)
 
     async def _start_location_job(self, body):
-        """Move thumbnails or Remove thumbnails of removed sources (#320)."""
+        """Move thumbnails or Remove thumbnails of removed sources (#320).
+        The request was checked as a same-origin JSON POST (#685)."""
         if body["mode"] == "prune":
             refused = location_refusal()
             if refused is not None:

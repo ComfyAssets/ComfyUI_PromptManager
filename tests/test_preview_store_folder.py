@@ -22,9 +22,11 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 try:
     from tests.test_thumbnail_auto import AutoThumbnailCase, _entry, WAIT
     from tests.test_api_images import make_png
+    from tests.thumbnail_roots_fixture import allow_thumbnail_parents
 except ImportError:  # discovered with tests/ as the top-level directory
     from test_thumbnail_auto import AutoThumbnailCase, _entry, WAIT
     from test_api_images import make_png
+    from thumbnail_roots_fixture import allow_thumbnail_parents
 
 from py.api import preview_location, preview_store, thumbnail_settings  # noqa: E402
 
@@ -36,6 +38,7 @@ class FolderModeCase(AutoThumbnailCase):
 
     async def asyncSetUp(self):
         await super().asyncSetUp()
+        allow_thumbnail_parents(self, self.comfy_dir)
         self.folder = self.use_folder(self.comfy_dir / "thumbs")
         self.old_store = self.output_dir / "thumbnails"
 
@@ -68,7 +71,11 @@ class TestFolderModeRoutes(FolderModeCase):
         key = self.key_folder().name
         self.assertRegex(key, r"^output-[0-9a-f]{8}$")
         entry = self.marker()["keys"][key]
-        self.assertEqual(entry["path"], str(self.output_dir))
+        # Hashes, never the source's path or file id (#685).
+        self.assertEqual(
+            entry["path_hash"], preview_location.value_hash(str(self.output_dir))
+        )
+        self.assertNotIn(str(self.output_dir), json.dumps(self.marker()))
         self.assertEqual(entry["install"], "install-a")
 
     async def test_another_case_of_the_source_finds_the_same_key(self):

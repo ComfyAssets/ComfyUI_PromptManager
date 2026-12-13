@@ -228,7 +228,11 @@
     "thumbnail_location.cleanup_pending",
     "thumbnail_location.default_path",
     "thumbnail_location.mode",
+    "thumbnail_location.name",
     "thumbnail_location.path",
-    "thumbnail_location.problem"
+    "thumbnail_location.problem",
+    "thumbnail_location.root",
+    "thumbnail_location.roots",
+    "thumbnail_location.roots_env"
   ]
 }

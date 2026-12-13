@@ -199,12 +199,27 @@ class FolderGone(Exception):
     """The destination cannot take writes any more (abort the move)."""
 
 
-def _make_folders(base, relative_dir, created):
+def _confined(path, within):
+    """Whether *path* may be written or removed: *within* may hold previews
+    (an allowed thumbnail folder or a source's own ``thumbnails`` folder) and
+    *path* resolves inside it (#685, the second line of defense)."""
+    try:
+        preview_location.require_store(path, within)
+    except (preview_location.NotAllowed, OSError):
+        logger.warning(f"Refusing a thumbnail path outside its folder: {path}")
+        return False
+    return True
+
+
+def _make_folders(base, relative_dir, created, *, within):
     """Make ``base/relative_dir`` one folder at a time (*base* must exist);
-    every folder made is added to *created*."""
+    every folder made is added to *created*. Each must resolve inside
+    *within* (CopyFailed otherwise)."""
     current = Path(base)
     for part in relative_dir:
         current = current / part
+        if not _confined(current, within):
+            raise CopyFailed("Outside the thumbnail folder; left as it is")
         try:
             os.mkdir(current)
             created.append(str(current))
@@ -231,10 +246,13 @@ def refuse_links(base, relative_dir):
             raise CopyFailed("a link in the destination")
 
 
-def copy_one(source, destination, size, mtime_ns, created, *, long_paths=None):
+def copy_one(source, destination, size, mtime_ns, created, *, within, long_paths=None):
     """Copy one preview; returns ``"moved"`` or ``"skipped"`` (already
-    there). Raises CopyFailed (this file) or FolderGone (the destination)."""
+    there). Raises CopyFailed (this file, or a destination that does not
+    resolve inside *within*) or FolderGone (the destination)."""
     destination = Path(destination)
+    if not _confined(destination, within):
+        raise CopyFailed("Outside the thumbnail folder; left as it is")
     if too_long(destination, long_paths):
         raise CopyFailed("Path too long for Windows; the original is shown")
     wanted = rounded_mtime_ns(mtime_ns)
@@ -261,26 +279,29 @@ def copy_one(source, destination, size, mtime_ns, created, *, long_paths=None):
         os.utime(temp, ns=(wanted, wanted))
         os.replace(temp, destination)
     except CopyFailed:
-        _unlink(temp)
+        _unlink(temp, within=within)
         raise
     except FileNotFoundError as error:
-        _unlink(temp)
+        _unlink(temp, within=within)
         if not Path(source).exists():
             raise CopyFailed("Could not be read; made again on view") from error
         raise FolderGone(str(error)) from error
     except OSError as error:
-        _unlink(temp)
+        _unlink(temp, within=within)
         if error.errno in (errno.ENOSPC, errno.EDQUOT, errno.EROFS):
             raise FolderGone(str(error)) from error
         raise CopyFailed("Could not be copied; made again on view") from error
     return "moved"
 
 
-def _unlink(path):
+def _unlink(path, *, within):
     """Remove a copy's temp file after a failed copy; True when it is gone.
 
     One that cannot go (a Windows lock, permissions) is logged with its path;
-    the next start's temp sweep removes it (``.pm-move-*.tmp``)."""
+    the next start's temp sweep removes it (``.pm-move-*.tmp``). A path that
+    does not resolve inside *within* is never removed (False)."""
+    if not _confined(path, within):
+        return False
     try:
         os.unlink(path)
         return True
@@ -315,12 +336,16 @@ def remove_file(path, *, sleep=time.sleep):
     return False
 
 
-def remove_empty_folders(top, *, keep_top=False):
+def remove_empty_folders(top, *, within, keep_top=False):
     """``rmdir`` the empty folders below *top* (and *top*), bottom-up, never
     through a link. A folder holding only OS metadata files loses them first.
-    Returns the folders that could not be removed."""
+    *top* must resolve inside *within* (an allowed thumbnail folder or a
+    source's ``thumbnails`` folder); otherwise nothing is touched. Returns the
+    folders that could not be removed."""
     top = Path(top)
     left = []
+    if not _confined(top, within):
+        return [top]
     if not top.is_dir() or preview_location.is_link_like(top):
         return left
     # Top-down, pruning every link, junction or reparse point, then bottom-up:

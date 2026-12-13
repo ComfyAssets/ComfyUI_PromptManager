@@ -18,6 +18,7 @@ from .thumbnail_move_plan import (
     _read_json,
     _refusal,
     _remove,
+    request_refusal,
 )
 from . import thumbnail_move_plan as move_plan
 
@@ -59,8 +60,19 @@ class ThumbnailMoveRecoveryMixin:
         ):
             _remove(path)  # the switch happened; only the journal was left
             return
+        folder = target.get("path") if target.get("mode") == "folder" else None
+        if folder and preview_location.allowed_folder(folder) is None:
+            # Never written to or removed from (#685).
+            self.logger.warning(
+                "An interrupted thumbnail move named a folder that is not "
+                "allowed; it is left as it is"
+            )
+            _remove(path)
+            return
         for store in journal.get("stores") or []:
             if not isinstance(store, str) or not os.path.isdir(store):
+                continue
+            if not _journal_store_allowed(store, folder):
                 continue
             for current, dirs, names in os.walk(store):
                 dirs[:] = [
@@ -71,10 +83,12 @@ class ThumbnailMoveRecoveryMixin:
                 for name in names:
                     if files.MOVE_TEMP.search(name):
                         files.remove_file(Path(current) / name)
-        for folder in reversed(journal.get("created_dirs") or []):
-            if not isinstance(folder, str) or not os.path.isdir(folder):
+        for created in reversed(journal.get("created_dirs") or []):
+            if not isinstance(created, str) or not os.path.isdir(created):
                 continue
-            for current, dirs, names in os.walk(folder):
+            if not _journal_store_allowed(created, folder):
+                continue
+            for current, dirs, names in os.walk(created):
                 dirs[:] = [
                     d
                     for d in dirs
@@ -83,18 +97,19 @@ class ThumbnailMoveRecoveryMixin:
                 for name in names:
                     if files._preview_parts(name) or files.is_temp_name(name):
                         files.remove_file(Path(current) / name)
-            files.remove_empty_folders(folder)
-        folder = target.get("path")
+            files.remove_empty_folders(created, within=folder or created)
         if journal.get("created_folder") and folder and os.path.isdir(folder):
             names = set(os.listdir(folder))
             if names <= {preview_location.MARKER_NAME}:
                 _remove(preview_location.marker_path(folder))
-                files.remove_empty_folders(folder)
+                files.remove_empty_folders(folder, within=folder)
         _remove(path)
         self.logger.info("An interrupted thumbnail move was undone; nothing changed")
 
     def _cleanup_reachable(self, entry):
         folder = entry.get("folder")
+        if folder and preview_location.allowed_folder(folder) is None:
+            return True  # forgotten without being touched (_cleanup_entry)
         if folder:
             return os.path.isdir(folder)
         return True
@@ -142,7 +157,10 @@ class ThumbnailMoveRecoveryMixin:
 
     # ── Recreate and Use this folder (Part 4) ─────────────────────────
 
-    async def recreate_thumbnail_folder(self, _request):
+    async def recreate_thumbnail_folder(self, request):
+        refused = request_refusal(request)
+        if refused is not None:
+            return refused
         blocker = self._jobs.blocker(THUMBNAILS_JOB_KIND, admission="guarded")
         if blocker is not None:
             return busy_response(JobBusy(blocker))
@@ -174,6 +192,8 @@ class ThumbnailMoveRecoveryMixin:
         if setting.mode != preview_store.FOLDER_MODE or not setting.path:
             return "location-same"
         folder = setting.path
+        if preview_location.allowed_folder(folder) is None:
+            return "location-not-allowed"
         if os.path.isdir(folder):
             if preview_location.read_marker(folder) is not None:
                 return "location-has-marker"
@@ -188,11 +208,16 @@ class ThumbnailMoveRecoveryMixin:
                 return "location-not-writable"
         try:
             marker_id = preview_location.init_folder(folder, created_by_pm=True)
+        except preview_location.NotAllowed:
+            return "location-not-allowed"
         except OSError:
             return "location-not-writable"
         return self._commit_location_id(marker_id)
 
-    async def adopt_thumbnail_folder(self, _request):
+    async def adopt_thumbnail_folder(self, request):
+        refused = request_refusal(request)
+        if refused is not None:
+            return refused
         blocker = self._jobs.blocker(THUMBNAILS_JOB_KIND, admission="guarded")
         if blocker is not None:
             return busy_response(JobBusy(blocker))
@@ -210,6 +235,8 @@ class ThumbnailMoveRecoveryMixin:
         setting = preview_store.setting()
         if setting.mode != preview_store.FOLDER_MODE or not setting.path:
             return "location-same"
+        if preview_location.allowed_folder(setting.path) is None:
+            return "location-not-allowed"
         try:
             marker = preview_location.read_marker(setting.path)
         except OSError:
@@ -244,3 +271,13 @@ class ThumbnailMoveRecoveryMixin:
             return "location-not-writable"
         preview_store.refresh()
         return None
+
+
+def _journal_store_allowed(store, folder):
+    """Whether a store a journal names may be cleaned: inside the allowed
+    thumbnail folder it moved to, or a source's own ``thumbnails`` folder."""
+    try:
+        preview_location.require_store(store, folder or store)
+    except preview_location.NotAllowed:
+        return False
+    return True

@@ -35,6 +35,8 @@ import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 
+from . import thumbnail_roots
+
 try:
     from ...utils import library_location
 except ImportError:  # tests import the package top-level
@@ -48,6 +50,8 @@ MARKER_NAME = ".promptmanager-thumbnails.json"
 MARKER_VERSION = 1
 # Beside the marker while one process re-reads, changes and replaces it.
 MARKER_LOCK_NAME = ".promptmanager-thumbnails.lock"
+# A source's own preview folder (``preview_store.PREVIEW_FOLDER``).
+SOURCE_STORE_NAME = "thumbnails"
 MARKER_LOCK_TIMEOUT = 1.5  # a writer waits this long (under preview_store.IO_BUDGET)
 MARKER_LOCK_STALE = 30.0  # a lock this old was left by a writer that died
 MARKER_LOCK_POLL = 0.02
@@ -67,8 +71,8 @@ PATH_MARGIN = 40
 VALIDATION_TIMEOUT = 5.0
 FILE_ATTRIBUTE_REPARSE_POINT = 0x400
 
-_RESERVED = re.compile(r"^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$", re.IGNORECASE)
-_BAD_CHARS = re.compile(r'[<>:"|?*\x00-\x1f]')
+_RESERVED = thumbnail_roots.RESERVED
+_BAD_CHARS = thumbnail_roots.BAD_CHARS
 
 # Problem codes, their HTTP status and the text the UI shows (no path).
 MESSAGES = {
@@ -78,8 +82,17 @@ MESSAGES = {
     ),
     "location-device-path": (
         400,
-        "Enter the folder as a drive letter or \\\\server\\share path, "
-        "without \\\\?\\.",
+        "Enter the folder as a drive letter path, without \\\\?\\.",
+    ),
+    "location-network-path": (
+        400,
+        "A network folder can't hold thumbnails. Map the share to a drive, list "
+        "a folder on it in PROMPT_MANAGER_THUMBNAIL_ROOTS and restart ComfyUI.",
+    ),
+    "location-not-allowed": (
+        400,
+        "Choose the default folder or a folder name under one of the folders "
+        "listed in PROMPT_MANAGER_THUMBNAIL_ROOTS.",
     ),
     "location-invalid-name": (
         400,
@@ -237,7 +250,9 @@ def form_problem(path, *, flavor=os.path):
     """
     if not isinstance(path, str) or not path.strip() or path != path.lstrip():
         return "location-not-absolute"
-    if path.replace("/", "\\").startswith(("\\\\?\\", "\\\\.\\")):
+    if thumbnail_roots.is_network_path(path):
+        return "location-network-path"
+    if thumbnail_roots.is_device_path(path):
         return "location-device-path"
     if _is_windows(flavor):
         drive, rest = ntpath.splitdrive(path)
@@ -317,6 +332,147 @@ def is_link_like(path):
     return bool(is_junction and is_junction(path))
 
 
+# ── confinement (#685) ───────────────────────────────────────────────
+
+
+class NotAllowed(ValueError):
+    """A folder that may not hold thumbnails, or a path outside it."""
+
+
+def default_folder():
+    """``<data folder>/data/thumbnails`` (D7B), or None when unknown."""
+    try:
+        return library_location.cache_dir("thumbnails")
+    except Exception:  # no data folder can be decided: no default
+        return None
+
+
+def _folded(path):
+    return os.path.normcase(os.path.normpath(path))
+
+
+def _lexical_root(path, listed):
+    """The listed root whose spelling is *path*'s parent, by text alone."""
+    parent = _folded(os.path.dirname(path))
+    for root in listed:
+        if parent in (_folded(root.path), _folded(root.spelling)):
+            return root
+    return None
+
+
+def allowed_folder(path, *, roots=None, default=library_location._UNSET):
+    """The resolved thumbnail folder *path* names when it may hold
+    thumbnails, else None. The one rule every caller uses.
+
+    Allowed: the default folder, or a folder directly inside a listed root
+    (``thumbnail_roots``), named by the name rules. The text is checked first
+    (form, network and device spellings, a listed parent): anything else is
+    refused without touching the filesystem. Only then are root and folder
+    resolved with ``os.path.realpath``: the result must stay directly inside
+    the root (``commonpath``) under the same name, so a link swapped in for
+    the folder is refused.
+    """
+    if not isinstance(path, str) or form_problem(path) is not None:
+        return None
+    listed = thumbnail_roots.roots() if roots is None else tuple(roots)
+    if default is library_location._UNSET:
+        default = default_folder()
+    absolute = os.path.abspath(path)
+    if default and _folded(absolute) == _folded(os.path.abspath(default)):
+        resolved = os.path.realpath(absolute)
+        if _folded(resolved) != _folded(os.path.realpath(default)):
+            return None
+        return resolved
+    name = os.path.basename(absolute)
+    if thumbnail_roots.name_problem(name) is not None:
+        return None
+    root = _lexical_root(absolute, listed)
+    if root is None:
+        return None
+    resolved = os.path.realpath(absolute)
+    if form_problem(resolved) is not None:
+        return None  # became a network or device path once resolved
+    folded_root, folded = _folded(root.path), _folded(resolved)
+    if os.path.commonpath([folded_root, folded]) != folded_root:
+        return None
+    if os.path.dirname(folded) != folded_root:
+        return None
+    if os.path.basename(folded) != os.path.normcase(name):
+        return None
+    return resolved
+
+
+def folder_for_request(location, *, roots=None, default=library_location._UNSET):
+    """The folder a request's ``{"mode": "folder", "root", "name"}`` names,
+    built here from the root's resolved path; None for anything else (a
+    ``path``, an unknown root id, a bad name). No filesystem access."""
+    if not isinstance(location, dict) or "path" in location:
+        return None
+    root_value, name = location.get("root"), location.get("name")
+    if root_value == thumbnail_roots.DEFAULT_ROOT:
+        if name is not None:
+            return None
+        if default is library_location._UNSET:
+            default = default_folder()
+        return os.path.abspath(default) if default else None
+    listed = thumbnail_roots.roots() if roots is None else tuple(roots)
+    root = thumbnail_roots.find_root(root_value, listed)
+    if root is None or thumbnail_roots.name_problem(name) is not None:
+        return None
+    return os.path.join(root.path, name)
+
+
+def describe_folder(path, *, roots=None, default=library_location._UNSET):
+    """``(root id or "default", name)`` of an allowed *path* by its text,
+    else ``(None, None)``. No filesystem access."""
+    if not isinstance(path, str) or form_problem(path) is not None:
+        return None, None
+    if default is library_location._UNSET:
+        default = default_folder()
+    absolute = os.path.abspath(path)
+    if default and _folded(absolute) == _folded(os.path.abspath(default)):
+        return thumbnail_roots.DEFAULT_ROOT, None
+    listed = thumbnail_roots.roots() if roots is None else tuple(roots)
+    root = _lexical_root(absolute, listed)
+    if root is None:
+        return None, None
+    return root.id, os.path.basename(absolute)
+
+
+def require_allowed(folder):
+    """The resolved *folder*; raises NotAllowed when it may not hold
+    thumbnails (the second line of defense of every writer)."""
+    resolved = allowed_folder(folder)
+    if resolved is None:
+        raise NotAllowed("not an allowed thumbnail folder")
+    return resolved
+
+
+def is_inside(path, folder):
+    """Whether *path* resolves inside (or to) *folder* (both resolved)."""
+    try:
+        base = _folded(os.path.realpath(folder))
+        target = _folded(os.path.realpath(path))
+        return os.path.commonpath([base, target]) == base
+    except ValueError:  # another drive
+        return False
+
+
+def require_inside(path, folder):
+    """Raise NotAllowed unless *path* resolves inside *folder*."""
+    if not is_inside(path, folder):
+        raise NotAllowed("outside the thumbnail folder")
+
+
+def require_store(path, within):
+    """Raise NotAllowed unless *within* may hold previews (an allowed
+    thumbnail folder, or a source's own ``thumbnails`` folder in source
+    mode) and *path* resolves inside it."""
+    if os.path.basename(os.path.normpath(str(within))) != SOURCE_STORE_NAME:
+        require_allowed(str(within))
+    require_inside(str(path), str(within))
+
+
 # ── source keys ──────────────────────────────────────────────────────
 
 
@@ -333,15 +489,15 @@ def slug(name):
 def source_key(spelling, identity, taken):
     """The key of a source: ``slug(basename) + "-" + sha256(identity)[:n]``.
 
-    *taken* maps existing keys to their identity; a key taken by another
-    identity grows its hash to 12, then 16 characters.
+    *taken* maps existing keys to their identity hash (``value_hash``); a
+    key taken by another identity grows its hash to 12, then 16 characters.
     """
     base = slug(ntpath.basename(str(spelling).rstrip("\\/")))
     digest = hashlib.sha256(str(identity).encode("utf-8")).hexdigest()
     for length in KEY_HASH_LENGTHS:
         key = f"{base}-{digest[:length]}"
         owner = taken.get(key)
-        if owner is None or owner == identity:
+        if owner is None or owner == digest:
             return key
     raise ValueError("no free source key")
 
@@ -357,19 +513,70 @@ def file_identity(path):
     return [info.st_dev, info.st_ino]
 
 
+def value_hash(value):
+    """sha256 of a marker value (a spelling, an identity or ``[dev, ino]``):
+    the marker records hashes, never host paths or file ids (#685)."""
+    if value is None:
+        return None
+    if isinstance(value, (list, tuple)):
+        value = ":".join(str(part) for part in value)
+    return hashlib.sha256(str(value).encode("utf-8")).hexdigest()
+
+
+def marker_entry(spelling, identity, dev_ino, install):
+    """A marker entry for a source, in hashed form."""
+    return {
+        "path_hash": value_hash(spelling),
+        "identity_hash": value_hash(identity),
+        "dev_ino_hash": value_hash(list(dev_ino) if dev_ino else None),
+        "install": install,
+    }
+
+
+def _entry_hash(entry, name):
+    """An entry's ``<name>_hash``, or the hash of an old plain value."""
+    hashed = entry.get(f"{name}_hash")
+    if isinstance(hashed, str):
+        return hashed
+    plain = entry.get(name)
+    if plain is None or plain == []:
+        return None
+    return value_hash(plain)
+
+
+def entry_identity_hash(entry):
+    """The identity hash of a marker entry (old plain entries included)."""
+    return _entry_hash(entry, "identity") if isinstance(entry, dict) else None
+
+
+def hashed_entry(entry):
+    """*entry* in hashed form: an old entry with a plain ``path``,
+    ``identity`` or ``dev_ino`` loses them for their hashes."""
+    if not any(name in entry for name in ("path", "identity", "dev_ino")):
+        return entry
+    kept = {k: v for k, v in entry.items() if k not in ("path", "identity", "dev_ino")}
+    for name in ("path", "identity", "dev_ino"):
+        kept[f"{name}_hash"] = _entry_hash(entry, name)
+    return kept
+
+
 def find_key(keys, spelling, identity, dev_ino):
     """The marker key of a source: the same configured spelling, then the
-    same identity text, then the same file id; or None."""
+    same identity text, then the same file id; or None. Entries hold hashes;
+    an old entry with plain values still matches."""
     keys = {k: v for k, v in keys.items() if valid_key(k) and isinstance(v, dict)}
+    wanted = value_hash(spelling)
     for key, entry in keys.items():
-        if entry.get("path") == spelling:
+        if _entry_hash(entry, "path") == wanted:
             return key
+    wanted = value_hash(identity)
     for key, entry in keys.items():
-        if entry.get("identity") == identity:
+        if _entry_hash(entry, "identity") == wanted:
             return key
     if dev_ino:
+        wanted = value_hash(list(dev_ino))
         for key, entry in keys.items():
-            if entry.get("dev_ino") == list(dev_ino):
+            if _entry_hash(entry, "dev_ino") == wanted:
                 return key
     return None
 
@@ -437,6 +644,7 @@ def _marker_lock(folder):
     any handle to it is open, and creating it then answers "access denied"
     instead of "exists" (#674). That is waited out like a held lock; a folder
     that stays denied until the timeout reports its PermissionError."""
+    require_allowed(folder)
     lock = os.path.join(folder, MARKER_LOCK_NAME)
     deadline = time.monotonic() + MARKER_LOCK_TIMEOUT
     while True:
@@ -493,7 +701,9 @@ def write_marker(folder, mutate):
     second install sharing the folder never drops this one's change (and
     the other way round). Callers hold ``preview_store.write_lock`` (threads
     of this process). Returns the marker written; TimeoutError when another
-    writer holds the lock too long."""
+    writer holds the lock too long. Raises NotAllowed for a folder that may
+    not hold thumbnails (#685). Old plain entries are written hashed."""
+    require_allowed(folder)
     with _marker_lock(folder):
         return _write_marker_locked(folder, mutate)
 
@@ -507,6 +717,10 @@ def _write_marker_locked(folder, mutate):
         "keys": dict(current.get("keys") or {}),
     }
     mutate(marker)
+    marker["keys"] = {
+        key: hashed_entry(entry) if isinstance(entry, dict) else entry
+        for key, entry in marker["keys"].items()
+    }
     if not marker.get("id"):
         raise ValueError("a marker needs an id")
     target = marker_path(folder)
@@ -533,7 +747,9 @@ def new_id():
 
 def init_folder(folder, *, created_by_pm=False):
     """The marker id of *folder*: an existing marker is adopted; a folder
-    without one gets a new marker (new id, no keys)."""
+    without one gets a new marker (new id, no keys). Raises NotAllowed for
+    a folder that may not hold thumbnails, before reading it."""
+    require_allowed(folder)
     existing = read_marker(folder)
     if existing is not None:
         return existing["id"]
@@ -602,6 +818,8 @@ class Context:
     environ: object = None
     # ComfyUI's folder_paths module (None: none; unset: imported).
     folder_paths: object = library_location._UNSET
+    # The listed thumbnail roots (None: ``thumbnail_roots.roots()``).
+    allowed_roots: tuple | None = None
 
 
 def _timed(func, timeout):
@@ -650,7 +868,10 @@ def _served(path, context):
 
 
 def _probe_write(path):
-    """Create and delete a probe file in *path*; False when refused."""
+    """Create and delete a probe file in *path*; False when refused (and
+    for a folder that may not hold thumbnails)."""
+    if allowed_folder(path) is None:
+        return False
     probe = os.path.join(path, f".pm-probe-{uuid.uuid4().hex[:8]}.tmp")
     try:
         with open(probe, "wb") as handle:
@@ -675,6 +896,14 @@ def location_problem(path, *, purpose, context, timeout=VALIDATION_TIMEOUT):
     code = form_problem(path, flavor=flavor)
     if code is not None:
         return code
+    if flavor is os.path:
+        # Anything not allowed is refused here, before the filesystem is
+        # touched, with one code whatever is there (#685).
+        resolved = allowed_folder(
+            path, roots=context.allowed_roots, default=context.default_path
+        )
+        if resolved is None:
+            return "location-not-allowed"
     path = flavor.abspath(path)
     default = bool(context.default_path) and flavor.normcase(path) == flavor.normcase(
         flavor.abspath(context.default_path)

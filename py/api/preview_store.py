@@ -48,6 +48,8 @@ FOLDER_MODE = preview_location.FOLDER_MODE
 PROBE_INTERVAL = 5.0
 IO_BUDGET = 2.0
 PROBE_THREAD = "pm-preview-probe"
+# The problem of a configured folder that may not hold thumbnails (#685).
+NOT_ALLOWED = "not-allowed"
 
 
 @dataclass(frozen=True)
@@ -128,7 +130,7 @@ def configure(value, *, context=None, check=True):
     with a generation bump, so no write that started before lands.
     """
     global _parsed, _available, _problem, _generation
-    parsed = preview_location.parse_location(value)
+    parsed = not_allowed_checked(preview_location.parse_location(value))
     problem = parsed.problem
     if parsed.mode == FOLDER_MODE and problem is None and context is not None:
         code = preview_location.location_problem(
@@ -137,14 +139,14 @@ def configure(value, *, context=None, check=True):
         if code == "location-unavailable":
             problem = "unreachable"
         elif code is not None:
-            problem = "invalid"
+            problem = NOT_ALLOWED if code == "location-not-allowed" else "invalid"
             parsed = preview_location.ParsedLocation(
                 mode=FOLDER_MODE,
                 path=parsed.path,
                 id=parsed.id,
                 install=parsed.install,
                 cleanup=parsed.cleanup,
-                problem="invalid",
+                problem=problem,
             )
     with write_lock:
         with _state_lock:
@@ -161,6 +163,22 @@ def configure(value, *, context=None, check=True):
     else:
         _probe.stop()
     return current()
+
+
+def not_allowed_checked(parsed):
+    """*parsed* with problem ``not-allowed`` when its folder may not hold
+    thumbnails (#685): config.json was written by a move any caller could
+    steer, so it is not trusted. A network path is refused from its text;
+    anything else outside the allowed folders without filesystem access. The
+    folder is then treated as unavailable: nothing is read, written or
+    removed there, and originals are shown."""
+    if parsed.mode != FOLDER_MODE or not isinstance(parsed.path, str):
+        return parsed
+    if preview_location.thumbnail_roots.is_network_path(parsed.path) or (
+        parsed.problem is None and preview_location.allowed_folder(parsed.path) is None
+    ):
+        return replace(parsed, problem=NOT_ALLOWED)
+    return parsed
 
 
 def refresh():
@@ -499,14 +517,13 @@ def _assign_key(root, location):
         keys = marker["keys"]
         key = preview_location.find_key(keys, spelling, identity, dev_ino)
         if key is None:
-            taken = {k: v.get("identity") for k, v in keys.items()}
-            key = preview_location.source_key(spelling, identity, taken)
-            keys[key] = {
-                "path": spelling,
-                "identity": identity,
-                "dev_ino": dev_ino,
-                "install": parsed.install,
+            taken = {
+                k: preview_location.entry_identity_hash(v) for k, v in keys.items()
             }
+            key = preview_location.source_key(spelling, identity, taken)
+            keys[key] = preview_location.marker_entry(
+                spelling, identity, dev_ino, parsed.install
+            )
         assigned["key"] = key
 
     try:

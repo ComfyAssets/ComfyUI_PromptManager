@@ -17,12 +17,13 @@ from . import preview_location, preview_store
 from . import thumbnail_move_files as files
 from .job_routes import busy_response
 from .jobs import THUMBNAILS_JOB_KIND, JobBusy
-from .thumbnail_location import default_path
 
 try:
     from ...utils import library_location
+    from ...utils.file_reveal import is_same_origin_request
 except ImportError:  # tests import the package top-level
     from utils import library_location
+    from utils.file_reveal import is_same_origin_request
 
 MOVE_TITLE = "Move thumbnails"
 FINISHING_TITLE = "Move thumbnails (finishing)"
@@ -64,6 +65,46 @@ def _refusal(code, status=None, **extra):
         {"success": False, "code": code, "error": text, **extra},
         status=status or known_status,
     )
+
+
+def request_refusal(request):
+    """The 403 or 415 for a request that is not a same-origin JSON POST, else
+    None: the routes that choose, make or change the thumbnail folder take the
+    "Show in folder" route's checks (#685)."""
+    if not is_same_origin_request(request.headers, request.scheme):
+        return web.json_response(
+            {
+                "success": False,
+                "code": "not-same-origin",
+                "error": "This page's address does not match the server's.",
+            },
+            status=403,
+        )
+    if request.content_type != "application/json":
+        # A non-JSON POST is a CORS "simple" request with no preflight.
+        return web.json_response(
+            {
+                "success": False,
+                "code": "unsupported-media-type",
+                "error": "Send the request as application/json.",
+            },
+            status=415,
+        )
+    return None
+
+
+def target_problem(target):
+    """``location-not-allowed`` for a requested location the server does not
+    build itself: a ``path``, an unknown root id or a bad name (#685); else
+    None. No filesystem access."""
+    if "path" in target:
+        return "location-not-allowed"
+    if target["mode"] == preview_store.FOLDER_MODE:
+        if preview_location.folder_for_request(target) is None:
+            return "location-not-allowed"
+    elif set(target) != {"mode"}:
+        return "location-not-allowed"
+    return None
 
 
 def journal_path():
@@ -204,6 +245,9 @@ class ThumbnailMovePlanMixin:
     # ── review ────────────────────────────────────────────────────────
 
     async def plan_thumbnail_move(self, request):
+        refused = request_refusal(request)
+        if refused is not None:
+            return refused
         try:
             body = await request.json()
         except (ValueError, UnicodeDecodeError):
@@ -230,6 +274,9 @@ class ThumbnailMovePlanMixin:
                 },
                 status=400,
             )
+        code = target_problem(target)
+        if code is not None:
+            return _refusal(code)
         blocker = self._jobs.blocker(THUMBNAILS_JOB_KIND, admission="guarded")
         if blocker is not None:
             return busy_response(JobBusy(blocker))
@@ -275,18 +322,21 @@ class ThumbnailMovePlanMixin:
         location = preview_store.current()
         install = old.install or str(uuid.uuid4())
         target_path = None
-        default = default_path()
+        default = preview_location.default_folder()
         if target["mode"] == preview_store.FOLDER_MODE:
-            raw = target.get("path")
-            if not isinstance(raw, str):
-                return "location-not-absolute"
+            # The server builds the folder from the root id and name, and
+            # resolves it: never a path from the request (#685).
+            built = preview_location.folder_for_request(target)
+            resolved = built and preview_location.allowed_folder(built)
+            if not resolved:
+                return "location-not-allowed"
             context = self._thumbnail_location_context()
             code = preview_location.location_problem(
-                raw, purpose="move", context=context
+                resolved, purpose="move", context=context
             )
             if code is not None:
                 return code
-            target_path = os.path.abspath(raw)
+            target_path = resolved
         elif old.mode == preview_store.SOURCE_MODE and not old.problem:
             return "location-same"
         target_default = bool(default) and os.path.normcase(
@@ -303,7 +353,10 @@ class ThumbnailMovePlanMixin:
             marker = preview_location.read_marker(old.path) or {}
             old_keys = marker.get("keys") or {}
         new_keys = dict((target_marker or {}).get("keys") or {})
-        taken = {key: entry.get("identity") for key, entry in new_keys.items()}
+        taken = {
+            key: preview_location.entry_identity_hash(entry)
+            for key, entry in new_keys.items()
+        }
         sources = []
         for root in roots:
             identity = os.path.normcase(os.path.realpath(root))
@@ -326,7 +379,7 @@ class ThumbnailMovePlanMixin:
                 )
                 if key is None or taken.get(key, identity) != identity:
                     key = preview_location.source_key(root, identity, taken)
-                taken[key] = identity
+                taken[key] = preview_location.value_hash(identity)
                 new_store = os.path.join(target_path, key)
             else:
                 new_store = str(preview_store.source_folder(root))
@@ -368,7 +421,7 @@ class ThumbnailMovePlanMixin:
         if old.mode != preview_store.FOLDER_MODE or not location.available:
             return []
         listed = {
-            os.path.normcase(os.path.realpath(root))
+            preview_location.value_hash(os.path.normcase(os.path.realpath(root)))
             for root in self._all_source_roots()
         }
         found = []
@@ -377,12 +430,11 @@ class ThumbnailMovePlanMixin:
                 continue  # a marker is data: never a path out of the folder
             if entry.get("install") not in (install, None):
                 continue
-            if entry.get("identity") in listed:
+            if preview_location.entry_identity_hash(entry) in listed:
                 continue
             store = os.path.join(old.path, key)
-            found.append(
-                (key, store, files.scan_store(store, entry.get("path") or store))
-            )
+            # The marker holds hashes, never the source's path: the key labels it.
+            found.append((key, store, files.scan_store(store, store)))
         return found
 
     def _source_labels(self, roots):

@@ -22,6 +22,11 @@ sys.modules.setdefault("server", MagicMock())
 from py.api import preview_location as pl  # noqa: E402
 from py.api import preview_store  # noqa: E402
 
+try:
+    from tests.thumbnail_roots_fixture import allow_thumbnail_parents, roots_for
+except ImportError:  # discovered with tests/ as the top-level directory
+    from thumbnail_roots_fixture import allow_thumbnail_parents, roots_for
+
 REPO = Path(__file__).resolve().parent.parent
 
 
@@ -60,7 +65,7 @@ class TestForm(unittest.TestCase):
     def test_windows_spellings(self):
         cases = {
             "D:\\Thumbs": None,
-            "\\\\server\\share\\thumbs": None,
+            "\\\\server\\share\\thumbs": "location-network-path",
             "C:thumbs": "location-not-absolute",
             "\\thumbs": "location-not-absolute",
             "thumbs": "location-not-absolute",
@@ -133,14 +138,17 @@ class TestSourceKeys(unittest.TestCase):
 
     def test_a_taken_key_grows_its_hash(self):
         first = pl.source_key("/a/out", "/a/out", {})
-        taken = {first: "/someone/else"}
+        taken = {first: pl.value_hash("/someone/else")}
         second = pl.source_key("/a/out", "/a/out", taken)
         self.assertRegex(second, r"^out-[0-9a-f]{12}$")
-        taken[second] = "/another"
+        taken[second] = pl.value_hash("/another")
         self.assertRegex(
             pl.source_key("/a/out", "/a/out", taken), r"^out-[0-9a-f]{16}$"
         )
-        self.assertEqual(pl.source_key("/a/out", "/a/out", {first: "/a/out"}), first)
+        self.assertEqual(
+            pl.source_key("/a/out", "/a/out", {first: pl.value_hash("/a/out")}),
+            first,
+        )
 
     def test_lookup_by_spelling_identity_then_file_id(self):
         keys = {
@@ -165,6 +173,7 @@ class TestMarker(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
         self.folder = self._tmp.name
+        allow_thumbnail_parents(self, os.path.dirname(self.folder))
 
     def test_init_creates_once_and_adopts_after(self):
         first = pl.init_folder(self.folder, created_by_pm=True)
@@ -210,9 +219,14 @@ class TestMarker(unittest.TestCase):
         import time
 
         start = str(time.time() + 1.0)
+        env = {
+            **os.environ,
+            "PROMPT_MANAGER_THUMBNAIL_ROOTS": os.path.dirname(self.folder),
+        }
         procs = [
             subprocess.Popen(  # nosec B603 - this interpreter, fixed arguments
-                [sys.executable, "-c", child, str(REPO), self.folder, tag, start]
+                [sys.executable, "-c", child, str(REPO), self.folder, tag, start],
+                env=env,
             )
             for tag in ("a", "b", "c")
         ]
@@ -297,6 +311,7 @@ class TestMarker(unittest.TestCase):
     def test_a_linked_folder_is_not_available(self):
         real = os.path.join(self.folder, "real")
         os.mkdir(real)
+        allow_thumbnail_parents(self, self.folder)
         marker_id = pl.init_folder(real)
         link = os.path.join(self.folder, "link")
         try:
@@ -323,7 +338,9 @@ class TestValidation(unittest.TestCase):
             environ={},
             long_paths=True,
             folder_paths=None,
+            allowed_roots=roots_for(self.base),
         )
+        allow_thumbnail_parents(self, self.base)
 
     def problem(self, path, purpose="move", **changes):
         context = self.context
@@ -338,16 +355,24 @@ class TestValidation(unittest.TestCase):
         self.assertIsNone(self.problem(os.path.join(self.base, "empty")))
 
     def test_codes(self):
+        # Each folder's parent is listed: the rules after the root check.
+        gone = os.path.join(self.base, "no")
+        os.mkdir(gone)
+        roots = roots_for(self.base, self.source, self.node, gone, *self.parent())
+        os.rmdir(gone)  # a listed root unplugged after startup
         cases = {
             "relative": "location-not-absolute",
             os.path.join(self.source, "thumbs"): "location-served",
             os.path.join(self.node, "thumbs"): "location-node-folder",
             self.base: "location-contains-source",
-            os.path.join(self.base, "no", "parent"): "location-parent-missing",
+            os.path.join(gone, "parent"): "location-parent-missing",
         }
         for path, code in cases.items():
             with self.subTest(path=path):
-                self.assertEqual(self.problem(path), code)
+                self.assertEqual(self.problem(path, allowed_roots=roots), code)
+
+    def parent(self):
+        return (os.path.dirname(self.base),)
 
     def test_the_default_may_sit_in_the_node_folder_and_make_its_parents(self):
         self.assertIsNone(self.problem(self.context.default_path))
@@ -360,16 +385,18 @@ class TestValidation(unittest.TestCase):
     def test_a_folder_inside_the_folder_in_use_is_refused(self):
         # Codex P2 on #592: the old key folders are removed after the move,
         # and with them a target nested inside one of them.
+        # Since #685 a target is a folder directly inside a listed root, so
+        # this needs the folder in use (and a key folder) listed as roots.
         folder = os.path.join(self.base, "thumbs")
         os.mkdir(folder)
         pl.init_folder(folder)
-        for nested in (
-            os.path.join(folder, "output-0123abcd", "nested"),
-            os.path.join(folder, "beside"),
-        ):
+        key = os.path.join(folder, "output-0123abcd")
+        os.mkdir(key)
+        roots = roots_for(self.base, folder, key)
+        for nested in (os.path.join(key, "nested"), os.path.join(folder, "beside")):
             with self.subTest(nested=nested):
                 self.assertEqual(
-                    self.problem(nested, current_path=folder),
+                    self.problem(nested, current_path=folder, allowed_roots=roots),
                     "location-inside-current",
                 )
 
@@ -406,8 +433,13 @@ class TestValidation(unittest.TestCase):
         self.assertEqual(code, "location-unavailable")
 
     def test_a_long_windows_path(self):
-        path = os.path.join(self.base, "t" * 220)
-        self.assertEqual(self.problem(path, long_paths=False), "location-path-too-long")
+        deep = os.path.join(self.base, "d" * 150)
+        os.mkdir(deep)
+        path = os.path.join(deep, "t" * 60)
+        self.assertEqual(
+            self.problem(path, long_paths=False, allowed_roots=roots_for(deep)),
+            "location-path-too-long",
+        )
 
     def test_every_code_has_a_message_without_a_path(self):
         for code, (status, text) in pl.MESSAGES.items():
@@ -426,6 +458,7 @@ class TestLocationRoutes(ImageAPITestCase):
     async def asyncSetUp(self):
         await super().asyncSetUp()
         self.addCleanup(preview_store.configure, None)
+        allow_thumbnail_parents(self, self.comfy_dir, self.output_dir)
 
     def use_folder(self):
         folder = self.comfy_dir / "thumbs"

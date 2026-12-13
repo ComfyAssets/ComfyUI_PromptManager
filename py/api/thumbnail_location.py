@@ -11,7 +11,7 @@ import os
 
 from aiohttp import web
 
-from . import preview_location, preview_store
+from . import preview_location, preview_store, thumbnail_roots
 
 try:
     from ...utils import library_location
@@ -25,11 +25,9 @@ NODE_FOLDER = os.path.dirname(
 
 
 def default_path():
-    """``<data folder>/data/thumbnails`` (D7B), or None when unknown."""
-    try:
-        return library_location.cache_dir("thumbnails")
-    except Exception:  # no data folder can be decided: no default
-        return None
+    """``<data folder>/data/thumbnails`` (D7B), or None when unknown
+    (``preview_location.default_folder``, the one the rules allow)."""
+    return preview_location.default_folder()
 
 
 def location_refusal(location=None):
@@ -137,7 +135,15 @@ class ThumbnailLocationMixin:
             ):
                 preview_store.mark_invalid()
             return preview_store.current()
-        if location.mode == preview_store.FOLDER_MODE and not location.available:
+        if location.problem == preview_store.NOT_ALLOWED:
+            self.logger.warning(
+                "The thumbnail folder is not an allowed folder: originals are "
+                "shown and nothing is written there. List its parent folder in "
+                f"{thumbnail_roots.ROOTS_ENV} and restart, or move the "
+                "thumbnails to the default folder or inside each source "
+                "(System › Sources & scans)."
+            )
+        elif location.mode == preview_store.FOLDER_MODE and not location.available:
             self.logger.warning(
                 "The thumbnail folder is unavailable "
                 f"({location.problem or 'checking'}): originals are shown and "
@@ -147,7 +153,8 @@ class ThumbnailLocationMixin:
 
     def _thumbnail_location_payload(self, *, with_path):
         """``{mode, available, problem}`` plus, for the settings GET only,
-        ``path`` and ``default_path`` (D6A)."""
+        ``path`` and ``default_path`` (D6A), the listed roots (``{id,
+        path}``) and the folder in use as a root id and name (#685)."""
         location = preview_store.current()
         payload = {
             "mode": location.mode,
@@ -159,4 +166,20 @@ class ThumbnailLocationMixin:
             payload["default_path"] = default_path()
             # Old copies a move still has to remove (#320 Part 3).
             payload["cleanup_pending"] = len(preview_store.setting().cleanup)
+            payload.update(_roots_payload(location))
         return payload
+
+
+def _roots_payload(location):
+    """The listed roots and the folder in use as ``root`` and ``name``
+    (None when it is not allowed: the page then says why and how to fix it
+    from ``problem`` and ``path``)."""
+    root = name = None
+    if location.path and location.problem != preview_store.NOT_ALLOWED:
+        root, name = preview_location.describe_folder(location.path)
+    return {
+        "roots": [{"id": r.id, "path": r.path} for r in thumbnail_roots.roots()],
+        "roots_env": thumbnail_roots.ROOTS_ENV,
+        "root": root,
+        "name": name,
+    }

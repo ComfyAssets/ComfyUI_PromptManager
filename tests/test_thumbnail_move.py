@@ -18,9 +18,11 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 try:
     from tests.test_api_admin import AdminAPITestCase
     from tests.test_api_images import make_png
+    from tests.thumbnail_roots_fixture import allow_thumbnail_parents
 except ImportError:  # discovered with tests/ as the top-level directory
     from test_api_admin import AdminAPITestCase
     from test_api_images import make_png
+    from thumbnail_roots_fixture import allow_thumbnail_parents
 
 from py.api import preview_location, preview_store  # noqa: E402
 from py.api import thumbnail_move_files as files  # noqa: E402
@@ -42,8 +44,9 @@ class MoveCase(AdminAPITestCase):
             patcher = patch.object(target, "journal_path", lambda: str(self.journal))
             patcher.start()
             self.addCleanup(patcher.stop)
-        default = patch(
-            "py.api.thumbnail_move_plan.default_path",
+        default = patch.object(
+            preview_location,
+            "default_folder",
             lambda: str(Path(self.tmpdir) / "default-thumbs"),
         )
         default.start()
@@ -52,6 +55,7 @@ class MoveCase(AdminAPITestCase):
         self.addCleanup(setattr, PromptManagerConfig, "THUMBNAIL_LOCATION", None)
         self.old_store = self.output_dir / "thumbnails"
         self.folder = Path(self.tmpdir) / "thumbs"
+        self.roots = allow_thumbnail_parents(self, self.tmpdir, self.output_dir)
         # Two media files with previews, an orphan, a temp and a note.
         make_png(self.output_dir / "a.png", size=(8, 8))
         make_png(self.output_dir / "sub" / "b.png", size=(8, 8))
@@ -61,15 +65,30 @@ class MoveCase(AdminAPITestCase):
         (self.old_store / ".a_thumb.part-1-1.webp").write_bytes(b"t")
         (self.old_store / "notes.txt").write_text("mine", encoding="utf-8")
 
+    def at(self, folder):
+        """The request location of *folder*: its root's id and its name."""
+        parent = os.path.normcase(os.path.realpath(Path(folder).parent))
+        root = next(r for r in self.roots if os.path.normcase(r.path) == parent)
+        return {"mode": "folder", "root": root.id, "name": Path(folder).name}
+
+    def origin(self):
+        return {"Origin": str(self.client.make_url("/")).rstrip("/")}
+
+    async def post(self, url, body=None, headers=None):
+        """A same-origin JSON POST, as the page sends it."""
+        return await self.client.post(
+            url, json={} if body is None else body, headers=headers or self.origin()
+        )
+
     async def plan(self, location):
-        resp = await self.client.post(PLAN, json={"mode": "move", "location": location})
+        resp = await self.post(PLAN, {"mode": "move", "location": location})
         return resp.status, await resp.json()
 
     async def move(self, location, confirmed=True):
         status, plan = await self.plan(location)
         self.assertEqual(status, 200, plan)
-        resp = await self.client.post(
-            START, json={"mode": "move", "token": plan["token"], "confirmed": confirmed}
+        resp = await self.post(
+            START, {"mode": "move", "token": plan["token"], "confirmed": confirmed}
         )
         body = await resp.json()
         self.assertEqual(resp.status, 202, body)
@@ -92,7 +111,7 @@ class MoveCase(AdminAPITestCase):
 
 class TestMoveToAFolder(MoveCase):
     async def test_review_counts_what_moves_is_removed_and_stays(self):
-        status, plan = await self.plan({"mode": "folder", "path": str(self.folder)})
+        status, plan = await self.plan(self.at(self.folder))
         self.assertEqual(status, 200, plan)
         totals = plan["totals"]
         self.assertEqual(
@@ -110,7 +129,7 @@ class TestMoveToAFolder(MoveCase):
 
     async def test_a_move_copies_switches_and_removes_old_copies(self):
         before = (self.output_dir / "a.png").read_bytes()
-        _plan, job = await self.move({"mode": "folder", "path": str(self.folder)})
+        _plan, job = await self.move(self.at(self.folder))
         self.assertEqual(job.state, "finished", job.log)
         self.assertEqual(job.counters["moved"], 2)
         keys = self.key_files()
@@ -133,7 +152,7 @@ class TestMoveToAFolder(MoveCase):
         self.assertEqual(copied.stat().st_mtime_ns % files.MTIME_STEP_NS, 0)
 
     async def test_the_move_back_removes_the_folder_it_made(self):
-        await self.move({"mode": "folder", "path": str(self.folder)})
+        await self.move(self.at(self.folder))
         _plan, job = await self.move({"mode": "source"})
         self.assertEqual(job.state, "finished", job.log)
         self.assertTrue((self.old_store / "a_thumb.webp").is_file())
@@ -142,16 +161,16 @@ class TestMoveToAFolder(MoveCase):
         self.assertEqual(self.config()["thumbnails"]["location"]["mode"], "source")
 
     async def test_folder_to_folder_keeps_the_key_names(self):
-        await self.move({"mode": "folder", "path": str(self.folder)})
+        await self.move(self.at(self.folder))
         first = self.key_files()
         other = Path(self.tmpdir) / "thumbs2"
-        _plan, job = await self.move({"mode": "folder", "path": str(other)})
+        _plan, job = await self.move(self.at(other))
         self.assertEqual(job.state, "finished", job.log)
         self.assertEqual(self.key_files(other), first)
         self.assertFalse(self.folder.exists())
 
     async def test_previews_of_sources_no_longer_listed_go_when_leaving(self):
-        await self.move({"mode": "folder", "path": str(self.folder)})
+        await self.move(self.at(self.folder))
         setting = preview_store.setting()
 
         def add(marker):
@@ -172,27 +191,23 @@ class TestMoveToAFolder(MoveCase):
         self.assertFalse(self.folder.exists())
 
     async def test_confirmation_and_a_stale_token(self):
-        status, plan = await self.plan({"mode": "folder", "path": str(self.folder)})
-        resp = await self.client.post(
-            START, json={"mode": "move", "token": plan["token"]}
-        )
+        status, plan = await self.plan(self.at(self.folder))
+        resp = await self.post(START, {"mode": "move", "token": plan["token"]})
         self.assertEqual((await resp.json())["code"], "confirmation-required")
-        resp = await self.client.post(
-            START, json={"mode": "move", "token": "nope", "confirmed": True}
+        resp = await self.post(
+            START, {"mode": "move", "token": "nope", "confirmed": True}
         )
         self.assertEqual(resp.status, 409)
         self.assertEqual((await resp.json())["code"], "plan-stale")
 
     async def test_a_folder_that_is_too_small_is_refused(self):
         with patch.object(move_plan, "_free", lambda _path: 1):
-            status, body = await self.plan({"mode": "folder", "path": str(self.folder)})
+            status, body = await self.plan(self.at(self.folder))
         self.assertEqual(status, 507)
         self.assertEqual(body["code"], "insufficient-space")
 
     async def test_validation_refusals_come_back_in_place(self):
-        status, body = await self.plan(
-            {"mode": "folder", "path": str(self.output_dir / "thumbs")}
-        )
+        status, body = await self.plan(self.at(self.output_dir / "thumbs"))
         self.assertEqual((status, body["code"]), (400, "location-served"))
         status, body = await self.plan({"mode": "source"})
         self.assertEqual(body["code"], "location-same")
@@ -208,7 +223,7 @@ class TestFailures(MoveCase):
             return real(source, destination, *args, **kwargs)
 
         with patch.object(files, "copy_one", failing):
-            _plan, job = await self.move({"mode": "folder", "path": str(self.folder)})
+            _plan, job = await self.move(self.at(self.folder))
         self.assertEqual(job.state, "finished")
         self.assertEqual((job.counters["moved"], job.counters["errors"]), (1, 1))
         self.assertFalse((self.old_store / "a_thumb.webp").exists())
@@ -218,7 +233,7 @@ class TestFailures(MoveCase):
             raise files.FolderGone("disk full")
 
         with patch.object(files, "copy_one", gone):
-            _plan, job = await self.move({"mode": "folder", "path": str(self.folder)})
+            _plan, job = await self.move(self.at(self.folder))
         self.assertEqual(job.state, "failed")
         self.assertIn("nothing changed", job.status_line)
         self.assertFalse(self.folder.exists())
@@ -227,7 +242,7 @@ class TestFailures(MoveCase):
         self.assertFalse(self.journal.exists())
 
     async def test_cancel_before_the_switch_changes_nothing(self):
-        status, plan = await self.plan({"mode": "folder", "path": str(self.folder)})
+        status, plan = await self.plan(self.at(self.folder))
         real = self.api._move_copy_one
 
         def cancel_first(pair, **kwargs):
@@ -236,8 +251,8 @@ class TestFailures(MoveCase):
             return real(pair, **kwargs)
 
         with patch.object(self.api, "_move_copy_one", cancel_first):
-            resp = await self.client.post(
-                START, json={"mode": "move", "token": plan["token"], "confirmed": True}
+            resp = await self.post(
+                START, {"mode": "move", "token": plan["token"], "confirmed": True}
             )
             job = self.api._jobs.get((await resp.json())["job"]["id"])
             await job.task
@@ -246,7 +261,7 @@ class TestFailures(MoveCase):
         self.assertEqual(preview_store.current().mode, "source")
 
     async def test_an_exit_during_the_copy_leaves_the_journal_for_the_next_start(self):
-        status, plan = await self.plan({"mode": "folder", "path": str(self.folder)})
+        status, plan = await self.plan(self.at(self.folder))
         real = self.api._move_copy_one
         exiting = {"now": False}
 
@@ -263,8 +278,8 @@ class TestFailures(MoveCase):
                 thumbnail_move.exit_signal, "requested", lambda: exiting["now"]
             ),
         ):
-            resp = await self.client.post(
-                START, json={"mode": "move", "token": plan["token"], "confirmed": True}
+            resp = await self.post(
+                START, {"mode": "move", "token": plan["token"], "confirmed": True}
             )
             job = self.api._jobs.get((await resp.json())["job"]["id"])
             await job.task
@@ -280,12 +295,10 @@ class TestFailures(MoveCase):
 
 class TestRestart(MoveCase):
     async def test_a_journal_left_after_the_switch_is_forgotten(self):
-        await self.move({"mode": "folder", "path": str(self.folder)})
+        await self.move(self.at(self.folder))
         self.journal.parent.mkdir(parents=True, exist_ok=True)
         self.journal.write_text(
-            json.dumps(
-                {"state": "copying", "to": {"mode": "folder", "path": str(self.folder)}}
-            ),
+            json.dumps({"state": "copying", "to": self.at(self.folder)}),
             encoding="utf-8",
         )
         self.api._move_recovered = False
@@ -295,7 +308,7 @@ class TestRestart(MoveCase):
 
     async def test_old_copies_that_waited_are_removed_by_the_finishing_job(self):
         with patch.object(files, "remove_file", lambda path, **_k: False):
-            _plan, job = await self.move({"mode": "folder", "path": str(self.folder)})
+            _plan, job = await self.move(self.at(self.folder))
         self.assertTrue(preview_store.setting().cleanup)
         self.assertTrue((self.old_store / "a_thumb.webp").exists())
         # Each removal that failed is an error the job counts and lists by path.
@@ -312,7 +325,7 @@ class TestRestart(MoveCase):
 
 class TestAdmission(MoveCase):
     async def test_automatic_previews_and_setting_changes_wait_for_the_move(self):
-        status, plan = await self.plan({"mode": "folder", "path": str(self.folder)})
+        status, plan = await self.plan(self.at(self.folder))
         seen = {}
         real = self.api._move_copy_one
 
@@ -321,8 +334,8 @@ class TestAdmission(MoveCase):
             return real(pair, **kwargs)
 
         with patch.object(self.api, "_move_copy_one", observe):
-            resp = await self.client.post(
-                START, json={"mode": "move", "token": plan["token"], "confirmed": True}
+            resp = await self.post(
+                START, {"mode": "move", "token": plan["token"], "confirmed": True}
             )
             job = self.api._jobs.get((await resp.json())["job"]["id"])
             refused = self.api._thumbnail_change_refused({"THUMBNAIL_QUALITY": 5})
@@ -341,7 +354,7 @@ class TestAdmission(MoveCase):
 
 class TestPrune(MoveCase):
     async def test_only_this_installs_removed_sources_go(self):
-        await self.move({"mode": "folder", "path": str(self.folder)})
+        await self.move(self.at(self.folder))
         install = preview_store.setting().install
 
         def add(marker):
@@ -356,7 +369,7 @@ class TestPrune(MoveCase):
         body = await resp.json()
         self.assertEqual([s["key"] for s in body["sources"]], ["old-0123abcd"])
         self.assertIn("1 source no longer listed", body["line"])
-        resp = await self.client.post(START, json={"mode": "prune"})
+        resp = await self.post(START, {"mode": "prune"})
         job = self.api._jobs.get((await resp.json())["job"]["id"])
         await job.task
         self.assertFalse((self.folder / "old-0123abcd").exists())
@@ -367,30 +380,28 @@ class TestPrune(MoveCase):
 
 class TestRecreate(MoveCase):
     async def test_recreate_and_its_refusals(self):
-        await self.move({"mode": "folder", "path": str(self.folder)})
+        await self.move(self.at(self.folder))
         url = "/prompt_manager/images/thumbnails/location/recreate"
-        resp = await self.client.post(url)
+        resp = await self.post(url)
         self.assertEqual((await resp.json())["code"], "location-has-marker")
         for child in sorted(self.folder.rglob("*"), reverse=True):
             child.rmdir() if child.is_dir() else child.unlink()
         self.folder.rmdir()
         self.assertFalse(preview_store.refresh())
-        resp = await self.client.post(url)
+        resp = await self.post(url)
         self.assertEqual(resp.status, 200, await resp.text())
         self.assertTrue(preview_store.current().available)
         self.assertNotEqual(self.config()["thumbnails"]["location"]["id"], None)
 
     async def test_use_this_folder_adopts_another_marker(self):
-        await self.move({"mode": "folder", "path": str(self.folder)})
+        await self.move(self.at(self.folder))
         marker = preview_location.read_marker(str(self.folder))
         marker["id"] = "someone-else"
         (self.folder / preview_location.MARKER_NAME).write_text(
             json.dumps(marker), encoding="utf-8"
         )
         self.assertFalse(preview_store.refresh())
-        resp = await self.client.post(
-            "/prompt_manager/images/thumbnails/location/adopt"
-        )
+        resp = await self.post("/prompt_manager/images/thumbnails/location/adopt")
         self.assertEqual(resp.status, 200, await resp.text())
         self.assertTrue(preview_store.current().available)
         self.assertEqual(self.config()["thumbnails"]["location"]["id"], "someone-else")
@@ -411,10 +422,14 @@ class TestFiles(unittest.TestCase):
     def test_a_failed_copys_temp_that_cannot_go_is_logged(self):
         with patch.object(files.os, "unlink", side_effect=PermissionError("held")):
             with self.assertLogs("prompt_manager.thumbnails", "WARNING") as logs:
-                self.assertFalse(files._unlink("D:/thumbs/.pm-move-1.tmp"))
+                self.assertFalse(
+                    files._unlink(
+                        "/x/thumbnails/.pm-move-1.tmp", within="/x/thumbnails"
+                    )
+                )
         self.assertIn(".pm-move-1.tmp", logs.output[0])
         with patch.object(files.os, "unlink", side_effect=FileNotFoundError()):
-            self.assertTrue(files._unlink("gone"))
+            self.assertTrue(files._unlink("thumbnails/gone", within="thumbnails"))
 
     def test_a_held_open_file_is_retried_then_left(self):
         waits = []
@@ -431,13 +446,13 @@ if __name__ == "__main__":
 
 class TestReviewFindings(MoveCase):
     async def test_moving_back_never_removes_previews_a_waiting_cleanup_named(self):
-        await self.move({"mode": "folder", "path": str(self.folder)})
+        await self.move(self.at(self.folder))
         other = Path(self.tmpdir) / "thumbs2"
         # The old copies in the first folder cannot go yet (held open).
         with patch.object(files, "remove_file", lambda path, **_k: False):
-            await self.move({"mode": "folder", "path": str(other)})
+            await self.move(self.at(other))
         self.assertTrue(preview_store.setting().cleanup)
-        _plan, job = await self.move({"mode": "folder", "path": str(self.folder)})
+        _plan, job = await self.move(self.at(self.folder))
         self.assertEqual(job.state, "finished", job.log)
         self.assertEqual(len(self.key_files()), 2)  # the previews moved back stay
 
@@ -452,7 +467,7 @@ class TestReviewFindings(MoveCase):
             (store / "link").symlink_to(outside, target_is_directory=True)
         except OSError:
             self.skipTest("symlinks not permitted")
-        files.remove_empty_folders(store)
+        files.remove_empty_folders(store, within=store)
         self.assertTrue((outside / "empty").is_dir())
         self.assertTrue((outside / "Thumbs.db").exists())
 
@@ -460,7 +475,7 @@ class TestReviewFindings(MoveCase):
     async def test_moving_back_never_copies_through_an_existing_linked_folder(self):
         # Codex P1 on #592: an existing linked folder in the destination was
         # followed, and a file outside the source was replaced.
-        await self.move({"mode": "folder", "path": str(self.folder)})
+        await self.move(self.at(self.folder))
         outside = Path(self.tmpdir) / "outside-p1"
         outside.mkdir()
         (outside / "b_thumb.webp").write_bytes(b"not ours")
@@ -470,7 +485,7 @@ class TestReviewFindings(MoveCase):
             (self.old_store / "sub").symlink_to(outside, target_is_directory=True)
         except OSError:
             self.skipTest("symlinks not permitted")
-        _plan, job = await self.move({"mode": "source", "path": None})
+        _plan, job = await self.move({"mode": "source"})
         self.assertEqual((outside / "b_thumb.webp").read_bytes(), b"not ours")
         self.assertEqual(job.counters["errors"], 1, job.log)
         self.assertTrue((self.old_store / "a_thumb.webp").is_file())
@@ -485,7 +500,7 @@ class TestReviewFindings(MoveCase):
         store = Path(self.tmpdir) / "store-j"
         store.mkdir()
         _winapi.CreateJunction(str(outside), str(store / "junction"))
-        files.remove_empty_folders(store)
+        files.remove_empty_folders(store, within=store)
         self.assertTrue((outside / "empty").is_dir())
         self.assertTrue((outside / "Thumbs.db").exists())
 
@@ -494,7 +509,7 @@ class TestReviewFindings(MoveCase):
             raise PermissionError("denied")
 
         with patch.object(files, "_make_folders", broken):
-            _plan, job = await self.move({"mode": "folder", "path": str(self.folder)})
+            _plan, job = await self.move(self.at(self.folder))
         self.assertEqual(job.state, "failed")
         self.assertFalse(self.journal.exists())
         self.assertFalse(self.folder.exists())
@@ -511,13 +526,13 @@ class TestReviewFindings(MoveCase):
             return real(path)
 
         with patch.object(thumbnail_move, "_remove", stuck):
-            _plan, job = await self.move({"mode": "folder", "path": str(self.folder)})
+            _plan, job = await self.move(self.at(self.folder))
         self.assertEqual(job.state, "finished", job.log)
         self.assertEqual(len(self.key_files()), 2)
         self.assertEqual(preview_store.current().mode, "folder")
 
     async def test_a_hostile_key_is_never_pruned(self):
-        await self.move({"mode": "folder", "path": str(self.folder)})
+        await self.move(self.at(self.folder))
         victim = Path(self.tmpdir) / "victim"
         make_png(victim / "z_thumb.webp", size=(4, 4))
         marker = preview_location.read_marker(str(self.folder))
@@ -526,7 +541,7 @@ class TestReviewFindings(MoveCase):
             json.dumps(marker), encoding="utf-8"
         )
         preview_store.refresh()
-        resp = await self.client.post(START, json={"mode": "prune"})
+        resp = await self.post(START, {"mode": "prune"})
         job = self.api._jobs.get((await resp.json())["job"]["id"])
         await job.task
         self.assertTrue((victim / "z_thumb.webp").exists())

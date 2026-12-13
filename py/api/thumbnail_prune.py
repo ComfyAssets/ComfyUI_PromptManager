@@ -159,7 +159,7 @@ class ThumbnailPruneMixin:
                     removed += 1
                 else:
                     failed += 1
-        files.remove_empty_folders(store)
+        files.remove_empty_folders(store, within=os.path.dirname(store))
         return removed, failed
 
     @staticmethod

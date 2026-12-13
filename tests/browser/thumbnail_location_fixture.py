@@ -10,6 +10,9 @@ thumbnails job lands, so page tests set it here, inside the server's root:
   folder and whether any source grew a ``thumbnails/`` folder.
 - ``POST /__test__/thumbnail-folder/remove``: the thumbnail folder goes, as
   when its drive is unplugged; the server notices it on its next check.
+- ``POST /__test__/thumbnail-roots`` ``{"listed": false}``: no folder is
+  listed in ``PROMPT_MANAGER_THUMBNAIL_ROOTS`` until the next reset (#685);
+  by default the server's root is the one listed root.
 """
 
 from __future__ import annotations
@@ -31,19 +34,21 @@ def register_thumbnail_location_commands(
 ) -> Callable[[], None]:
     """Register the commands; returns the reset every reset runs."""
     from py.api import preview_location, preview_store
-    from py.api import thumbnail_location, thumbnail_move_plan
+    from py.api import thumbnail_move_plan, thumbnail_roots
     from py.config import PromptManagerConfig
     from py.config_store import get_config_store
 
     folder = root / FOLDER_NAME
     default = root / "default-thumbs"
-    custom = root / "custom-thumbs"  # a folder a page types in
+    custom = root / "custom-thumbs"  # a folder name a page types in
     journal = root / "data" / "thumbnail-move.json"
     # The move's journal and default folder live in this server's root, never
     # in the checkout's data folder.
     thumbnail_move_plan.journal_path = lambda: str(journal)
-    thumbnail_move_plan.default_path = lambda: str(default)
-    thumbnail_location.default_path = lambda: str(default)
+    preview_location.default_folder = lambda: str(default)
+    # The one listed thumbnail root: the server's own root (#685).
+    listed = thumbnail_roots.load_roots({thumbnail_roots.ROOTS_ENV: str(root)})
+    thumbnail_roots.set_roots(listed)
     api.recover_thumbnail_move()
 
     def forget_config(config: dict) -> dict:
@@ -56,6 +61,7 @@ def register_thumbnail_location_commands(
 
     def reset() -> None:
         thumbnail_move_plan._free = real_free
+        thumbnail_roots.set_roots(listed)
         preview_store.configure(None)
         PromptManagerConfig.THUMBNAIL_LOCATION = None
         store = get_config_store()
@@ -105,7 +111,9 @@ def register_thumbnail_location_commands(
         return {
             "folder": previews,
             "folder_exists": folder.exists() or default.exists() or custom.exists(),
-            "custom_path": str(custom),
+            "custom_path": str(Path(listed[0].path) / custom.name),
+            "custom_root": listed[0].path,
+            "custom_name": custom.name,
             "source_thumbnails": any(
                 (Path(source) / "thumbnails").exists() for source in sources
             ),
@@ -160,6 +168,12 @@ def register_thumbnail_location_commands(
     async def unlisted_source(_request: web.Request) -> web.Response:
         await api._run_in_executor(unlisted)
         return web.json_response({"success": True})
+
+    @routes.post("/__test__/thumbnail-roots")
+    async def set_roots(request: web.Request) -> web.Response:
+        data = await request.json()
+        thumbnail_roots.set_roots(listed if data.get("listed", True) else ())
+        return web.json_response({"roots": len(thumbnail_roots.roots())})
 
     @routes.post("/__test__/thumbnail-space/full")
     async def space_full(_request: web.Request) -> web.Response:
