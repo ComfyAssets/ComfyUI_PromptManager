@@ -249,20 +249,17 @@ def _verify(parsed):
     ``not-allowed``, so nothing is ever read, written or removed there and
     originals are shown. No answer in time: not verified (the probe tries
     again)."""
+    reason = []
     try:
-        resolved = preview_location.allowed_folder_within(parsed.path, IO_BUDGET)
+        resolved = preview_location.allowed_folder_within(
+            parsed.path, IO_BUDGET, reason=reason
+        )
     except (TimeoutError, OSError):
         return parsed, False
     if resolved is None:
-        # A listed root that is not there now is an outage the probe
-        # retries, never latched as a refusal (round 4).
-        try:
-            missing = preview_location._timed(
-                lambda: preview_location.root_unavailable(parsed.path), IO_BUDGET
-            )
-        except (TimeoutError, OSError):
-            missing = True
-        if missing:
+        # The rule's own answer (review 4): a listed root that could not be
+        # looked at is an outage the probe retries, never latched.
+        if reason:
             return parsed, False
         return replace(parsed, problem=NOT_ALLOWED), False
     return parsed, True

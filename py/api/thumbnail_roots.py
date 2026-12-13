@@ -191,24 +191,37 @@ def on_network_share(spelled, resolved):
     )
 
 
-def root_still_usable(root):
-    """Whether a root is still the real folder it was at startup: its
-    spelling is not a link and resolves to the same path. Checked at each
-    use, not only when the list was read."""
+USABLE, OUTAGE, REFUSED = "usable", "outage", "refused"
+
+
+def root_state(root):
+    """``USABLE`` when a root is still the real folder it was at startup
+    (its spelling is not a link and resolves to the same path), ``OUTAGE``
+    when it cannot be looked at now (an unplugged drive: retried, #685
+    review 4), else ``REFUSED``. A network drive is refused before the
+    folder is looked at. Checked at each use."""
     if is_remote_drive(root.spelling):
-        return False  # before the folder is looked at
+        return REFUSED  # before the folder is looked at
     try:
         if _is_link_like(root.spelling):
-            return False
+            return REFUSED
         if not stat_module.S_ISDIR(os.lstat(root.spelling).st_mode):
-            return False
+            return REFUSED
         resolved = os.path.realpath(root.spelling)
-    except (OSError, ValueError):
-        return False
+    except ValueError:
+        return REFUSED
+    except OSError:
+        return OUTAGE
     if on_network_share(root.spelling, resolved):
-        return False
+        return REFUSED
+    if os.path.normcase(resolved) != os.path.normcase(root.path):
+        return REFUSED
+    return USABLE
 
-    return os.path.normcase(resolved) == os.path.normcase(root.path)
+
+def root_still_usable(root):
+    """Whether a root is still usable now (``root_state``)."""
+    return root_state(root) == USABLE
 
 
 def _trimmed(entry, *, windows=None):

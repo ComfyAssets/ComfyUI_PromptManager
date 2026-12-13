@@ -675,5 +675,46 @@ class TestOneWalkerNeverFollows(MoveCase):
         self.assertEqual([c for c in spy.calls if c[0] != "os.lstat"], [])
 
 
+class TestTheRootCheckKeepsItsReason(MoveCase):
+    """Review 4: the first root check's own answer decides; an outage is
+    retried, a network-policy refusal does no filesystem I/O on the root."""
+
+    async def moved_under_a_root(self):
+        parent = Path(self.tmpdir) / "fast"
+        parent.mkdir()
+        self.roots = allow_thumbnail_parents(self, self.tmpdir, self.output_dir, parent)
+        _plan, job = await self.move(self.at(parent / "thumbs"))
+        self.assertEqual(job.state, "finished", job.log)
+        self.assertTrue(preview_store.refresh())
+        return parent
+
+    async def test_a_brief_outage_is_never_latched(self):
+        parent = await self.moved_under_a_root()
+        real = os.lstat
+        calls = []
+
+        def flaky(path, *args, **kwargs):
+            if os.fspath(path) == str(parent) and not calls:
+                calls.append(path)
+                raise FileNotFoundError(path)
+            return real(path, *args, **kwargs)
+
+        with patch.object(os, "lstat", flaky):
+            self.assertFalse(preview_store.refresh())
+        self.assertEqual(calls, [str(parent)])
+        self.assertIsNone(preview_store.setting().problem)
+        self.assertTrue(preview_store.refresh())
+
+    async def test_a_drive_now_mapped_is_refused_without_looking_at_it(self):
+        parent = await self.moved_under_a_root()
+        with (
+            patch.object(thumbnail_roots, "is_remote_drive", lambda _p: True),
+            PathSpy(parent) as spy,
+        ):
+            self.assertFalse(preview_store.refresh())
+        self.assertEqual(preview_store.setting().problem, "not-allowed")
+        self.assertEqual(spy.calls, [])
+
+
 if __name__ == "__main__":
     unittest.main()

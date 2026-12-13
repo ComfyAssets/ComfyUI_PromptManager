@@ -498,7 +498,7 @@ def _lexical_root(path, listed):
     return None
 
 
-def allowed_folder(path, *, roots=None, default=library_location._UNSET):
+def allowed_folder(path, *, roots=None, default=library_location._UNSET, reason=None):
     """The resolved thumbnail folder *path* names when it may hold
     thumbnails, else None. The one rule every caller uses.
 
@@ -533,7 +533,10 @@ def allowed_folder(path, *, roots=None, default=library_location._UNSET):
         return None
     if thumbnail_roots.is_remote_drive(absolute):
         return None  # the drive type first, before the folder is looked at
-    if not thumbnail_roots.root_still_usable(root) or _linked(absolute):
+    state = thumbnail_roots.root_state(root)
+    if state == thumbnail_roots.OUTAGE and reason is not None:
+        reason.append(thumbnail_roots.OUTAGE)  # retried, never latched
+    if state != thumbnail_roots.USABLE or _linked(absolute):
         return None
     resolved = os.path.realpath(absolute)
     if thumbnail_roots.on_network_share(absolute, resolved):
@@ -549,23 +552,6 @@ def allowed_folder(path, *, roots=None, default=library_location._UNSET):
     if os.path.basename(folded) != os.path.normcase(name):
         return None
     return resolved
-
-
-def root_unavailable(path, *, roots=None):
-    """Whether *path* is refused only because the listed root it names is
-    not there now (an unplugged drive, #685 round 4): an outage to retry,
-    not a policy refusal. Looks at the root's own spelling only (lstat)."""
-    if not isinstance(path, str) or form_problem(path) is not None:
-        return False
-    listed = thumbnail_roots.roots() if roots is None else tuple(roots)
-    root = _lexical_root(os.path.abspath(path), listed)
-    if root is None:
-        return False
-    try:
-        os.lstat(root.spelling)
-    except OSError:
-        return True
-    return False
 
 
 def allowed_folder_within(path, timeout=None, **kwargs):
