@@ -9,6 +9,8 @@
 - A rejected folder setting and an allowed folder holding its marker are
   the same store: never "left in place".
 - Windows device names: console names and spaces before the extension.
+- A listed root with a trailing separator; a listed root that is missing
+  for a while is an outage, not a refusal.
 """
 
 import json
@@ -439,6 +441,51 @@ class TestDeviceNames(unittest.TestCase):
     def test_without_ntpath_isreserved(self):
         with patch.object(thumbnail_roots, "_isreserved", None):
             self.assert_refused()
+
+
+class TestRootSpellingAndOutages(MoveCase):
+    """Item 7."""
+
+    def test_a_trailing_separator_is_stripped_before_the_root_is_checked(self):
+        real = Path(self.tmpdir) / "real-root"
+        real.mkdir()
+        roots = thumbnail_roots.load_roots(
+            {thumbnail_roots.ROOTS_ENV: str(real) + os.sep}
+        )
+        self.assertEqual([r.spelling for r in roots], [str(real)])
+        self.assertTrue(thumbnail_roots.root_still_usable(roots[0]))
+        self.assertEqual(thumbnail_roots._trimmed(os.sep), os.sep)
+        self.assertEqual(thumbnail_roots._trimmed("C:\\", windows=True), "C:\\")
+        self.assertEqual(
+            thumbnail_roots._trimmed("D:\\Fast\\\\", windows=True), "D:\\Fast"
+        )
+
+    @needs_symlinks
+    def test_a_linked_root_with_a_trailing_separator_is_refused(self):
+        real = Path(self.tmpdir) / "real-root"
+        real.mkdir()
+        link_dir(self, Path(self.tmpdir) / "root-link", real)
+        with self.assertLogs("prompt_manager.thumbnails", "WARNING"):
+            roots = thumbnail_roots.load_roots(
+                {thumbnail_roots.ROOTS_ENV: str(Path(self.tmpdir) / "root-link") + "/"}
+            )
+        self.assertEqual(roots, ())
+
+    async def test_a_missing_root_is_retried_not_refused(self):
+        parent = Path(self.tmpdir) / "fast"
+        parent.mkdir()
+        self.roots = allow_thumbnail_parents(self, self.tmpdir, self.output_dir, parent)
+        _plan, job = await self.move(self.at(parent / "thumbs"))
+        self.assertEqual(job.state, "finished", job.log)
+        self.assertTrue(preview_store.refresh())
+        away = Path(self.tmpdir) / "fast-unplugged"
+        parent.rename(away)
+        self.assertFalse(preview_store.refresh())
+        location = preview_store.current()
+        self.assertEqual((location.available, location.problem), (False, "unreachable"))
+        self.assertIsNone(preview_store.setting().problem)
+        away.rename(parent)
+        self.assertTrue(preview_store.refresh())
 
 
 if __name__ == "__main__":

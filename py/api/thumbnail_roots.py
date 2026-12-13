@@ -20,6 +20,7 @@ import hashlib
 import logging
 import ntpath
 import os
+import posixpath
 import re
 import stat as stat_module
 from dataclasses import dataclass
@@ -210,6 +211,18 @@ def root_still_usable(root):
     return os.path.normcase(resolved) == os.path.normcase(root.path)
 
 
+def _trimmed(entry, *, windows=None):
+    """*entry* without trailing separators (#685 round 4: ``link/`` would
+    be looked at through the link), a filesystem root (``/``, ``C:\\``)
+    kept as it is."""
+    windows = os.name == "nt" if windows is None else windows
+    separators = _SEPARATORS if windows else ("/",)
+    drive, rest = (ntpath if windows else posixpath).splitdrive(entry)
+    while len(rest) > 1 and rest.endswith(separators):
+        rest = rest[:-1]
+    return drive + rest
+
+
 def load_roots(environ=None):
     """The usable roots listed in *environ* (``os.environ`` by default), in
     listed order without repeats; each unusable entry is logged once."""
@@ -217,7 +230,7 @@ def load_roots(environ=None):
     raw = environ.get(ROOTS_ENV, "") or ""
     found = {}
     for entry in raw.split(os.pathsep):
-        entry = entry.strip()
+        entry = _trimmed(entry.strip())
         if not entry:
             continue
         problem = _root_problem(entry)

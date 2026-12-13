@@ -254,6 +254,16 @@ def _verify(parsed):
     except (TimeoutError, OSError):
         return parsed, False
     if resolved is None:
+        # A listed root that is not there now is an outage the probe
+        # retries, never latched as a refusal (round 4).
+        try:
+            missing = preview_location._timed(
+                lambda: preview_location.root_unavailable(parsed.path), IO_BUDGET
+            )
+        except (TimeoutError, OSError):
+            missing = True
+        if missing:
+            return parsed, False
         return replace(parsed, problem=NOT_ALLOWED), False
     return parsed, True
 
