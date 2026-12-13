@@ -2,11 +2,13 @@
 
 - A startup check that did not finish keeps the folder pending: the full
   startup rules run again before it is ever available.
+- A key folder that is a link is refused before anything follows it.
 """
 
 import os
 import sys
 import unittest
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -17,9 +19,42 @@ from py.api import preview_store  # noqa: E402
 from py.config import PromptManagerConfig  # noqa: E402
 
 try:
-    from tests.test_thumbnail_move import MoveCase
+    from tests.test_api_images import make_png
+    from tests.test_thumbnail_move import START, MoveCase
+    from tests.test_thumbnail_rejected_folder import PathSpy
 except ImportError:  # discovered with tests/ as the top-level directory
-    from test_thumbnail_move import MoveCase
+    from test_api_images import make_png
+    from test_thumbnail_move import START, MoveCase
+    from test_thumbnail_rejected_folder import PathSpy
+
+needs_symlinks = unittest.skipUnless(hasattr(os, "symlink"), "needs symlinks")
+
+
+class FollowSpy(PathSpy):
+    """Every call that follows *link* (anything but an lstat of the link
+    itself, anything below it) or reaches one of *targets*."""
+
+    def __init__(self, link, *targets):
+        super().__init__(link, *targets)
+        self.link = os.path.normcase(str(link))
+        if hasattr(os, "statvfs"):  # shutil.disk_usage on POSIX
+            self._stack.enter_context(
+                patch.object(os, "statvfs", self._wrap("os.statvfs", os.statvfs))
+            )
+
+    def following(self):
+        return [
+            (name, path)
+            for name, path in self.calls
+            if not (name == "os.lstat" and os.path.normcase(path) == self.link)
+        ]
+
+
+def link_dir(case, link, target):
+    try:
+        Path(link).symlink_to(target, target_is_directory=True)
+    except OSError:
+        case.skipTest("symlinks not permitted")
 
 
 def first_call_times_out(real):
@@ -87,6 +122,116 @@ class TestAStartupTimeoutKeepsTheStartupRules(MoveCase):
             )
             self.assertFalse(preview_store.refresh())
         self.assertEqual(preview_store.current().problem, "invalid")
+
+
+class TestWalkDown(unittest.TestCase):
+    @needs_symlinks
+    def test_nothing_below_a_link_is_looked_up(self):
+        import tempfile
+
+        base = Path(tempfile.mkdtemp())
+        self.addCleanup(__import__("shutil").rmtree, base)
+        (base / "real" / "sub").mkdir(parents=True)
+        elsewhere = base.parent / (base.name + "-elsewhere")
+        elsewhere.mkdir()
+        self.addCleanup(elsewhere.rmdir)
+        link_dir(self, base / "key", elsewhere)
+        with FollowSpy(base / "key", elsewhere) as spy:
+            deepest, linked = pl.walk_down(base, base / "key" / "a" / "b")
+        self.assertEqual((deepest, linked), (base, base / "key"))
+        self.assertEqual(spy.following(), [])
+        self.assertEqual(
+            pl.walk_down(base, base / "real" / "sub" / "x"),
+            (base / "real" / "sub", None),
+        )
+        self.assertEqual(pl.walk_down(base, base / "missing" / "x"), (base, None))
+        self.assertEqual(pl.first_link(base, base.parent / "x"), base.parent / "x")
+
+
+class TestALinkedKeyFolderIsRefused(MoveCase):
+    """Item 2: a key folder already there as a link is refused before
+    anything follows it, at the review and again at the start."""
+
+    async def key_of_the_move(self):
+        status, plan = await self.plan(self.at(self.folder))
+        self.assertEqual(status, 200, plan)
+        self.folder.mkdir(exist_ok=True)
+        pl.init_folder(str(self.folder), created_by_pm=True)
+        return self.folder / plan["sources"][0]["key"]
+
+    @needs_symlinks
+    async def test_the_review_refuses_a_linked_key_without_following_it(self):
+        key = await self.key_of_the_move()
+        for name in ("elsewhere", "inside"):
+            with self.subTest(target=name):
+                # A link back inside the thumbnail folder is refused too.
+                target = (
+                    Path(self.tmpdir) / "elsewhere"
+                    if name == "elsewhere"
+                    else self.folder / "inside"
+                )
+                target.mkdir()
+                make_png(target / "a_thumb.webp", size=(4, 4))
+                link_dir(self, key, target)
+                with FollowSpy(key, target) as spy:
+                    status, body = await self.plan(self.at(self.folder))
+                self.assertEqual((status, body["code"]), (409, "location-linked-store"))
+                self.assertEqual(spy.following(), [])
+                key.unlink()
+
+    @needs_symlinks
+    async def test_a_link_planted_after_the_review_is_refused_at_the_start(self):
+        status, plan = await self.plan(self.at(self.folder))
+        self.assertEqual(status, 200, plan)
+        self.folder.mkdir(exist_ok=True)
+        key = self.folder / plan["sources"][0]["key"]
+        elsewhere = Path(self.tmpdir) / "elsewhere"
+        elsewhere.mkdir()
+        link_dir(self, key, elsewhere)
+        with FollowSpy(key, elsewhere) as spy:
+            resp = await self.post(
+                START, {"mode": "move", "token": plan["token"], "confirmed": True}
+            )
+            body = await resp.json()
+        self.assertEqual((resp.status, body["code"]), (409, "location-linked-store"))
+        self.assertEqual(spy.following(), [])
+        # Nothing was committed: the old previews are all still there.
+        self.assertTrue((self.old_store / "a_thumb.webp").is_file())
+        self.assertTrue((self.old_store / "sub" / "b_thumb.webp").is_file())
+        self.assertEqual(list(elsewhere.iterdir()), [])
+
+    @needs_symlinks
+    async def test_a_linked_source_store_is_refused_on_the_way_back(self):
+        _plan, job = await self.move(self.at(self.folder))
+        self.assertEqual(job.state, "finished", job.log)
+        store = self.output_dir / "thumbnails"
+        if store.exists():
+            __import__("shutil").rmtree(store)
+        elsewhere = Path(self.tmpdir) / "elsewhere"
+        elsewhere.mkdir()
+        link_dir(self, store, elsewhere)
+        with FollowSpy(store, elsewhere) as spy:
+            status, body = await self.plan({"mode": "source"})
+        self.assertEqual((status, body["code"]), (409, "location-linked-store"))
+        self.assertEqual(spy.following(), [])
+
+    @needs_symlinks
+    def test_prune_and_cleanup_never_follow_a_linked_key(self):
+        from py.api.thumbnail_prune import ThumbnailPruneMixin
+
+        self.folder.mkdir()
+        pl.init_folder(str(self.folder), created_by_pm=True)
+        elsewhere = Path(self.tmpdir) / "elsewhere"
+        elsewhere.mkdir()
+        make_png(elsewhere / "a_thumb.webp", size=(4, 4))
+        key = self.folder / "output-0123abcd"
+        link_dir(self, key, elsewhere)
+        with FollowSpy(key, elsewhere) as spy:
+            self.assertEqual(ThumbnailPruneMixin._prune_store(key), (0, 0))
+            self.api._remove_store(key, str(self.folder), job=None)
+            ThumbnailPruneMixin._forget_key(str(self.folder), "output-0123abcd", key)
+        self.assertEqual(spy.following(), [])
+        self.assertTrue((elsewhere / "a_thumb.webp").is_file())
 
 
 if __name__ == "__main__":

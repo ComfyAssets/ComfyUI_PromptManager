@@ -238,6 +238,10 @@ class StoreRoot:
                 raise preview_location.NotAllowed("a linked store")
         else:
             raise preview_location.NotAllowed("an unknown store")
+        # Top down from the store root, never through a link, before
+        # anything resolves the path (#685 round 4).
+        if preview_location.first_link(self.base, path) is not None:
+            raise preview_location.NotAllowed("a link in the store")
         preview_location.require_inside(str(path), self.base)
 
 
@@ -431,7 +435,7 @@ def remove_empty_folders(top, *, within, keep_top=False):
     left = []
     if not _confined(top, within):
         return [top]
-    if not top.is_dir() or preview_location.is_link_like(top):
+    if preview_location.is_link_like(top) or not top.is_dir():
         return left
     # Top-down, pruning every link, junction or reparse point, then bottom-up:
     # never into a folder outside *top* (Windows junctions included).

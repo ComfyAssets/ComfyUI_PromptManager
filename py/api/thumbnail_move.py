@@ -96,20 +96,15 @@ class ThumbnailMoveMixin:
         taken = self._take_move_plan(body)
         if isinstance(taken, tuple):
             return _start_refusal(*taken)
-        if taken.to_folder:
-            try:
-                still = await asyncio.wait_for(
-                    self._run_in_executor(
-                        target_still_allowed,
-                        taken.target["path"],
-                        taken.target_resolved,
-                    ),
-                    preview_location.VALIDATION_TIMEOUT,
-                )
-            except asyncio.TimeoutError:
-                return _start_refusal(409, "location-unavailable")
-            if not still:
-                return _start_refusal(400, "location-not-allowed")
+        try:
+            code = await asyncio.wait_for(
+                self._run_in_executor(plan_still_safe, taken),
+                preview_location.VALIDATION_TIMEOUT,
+            )
+        except asyncio.TimeoutError:
+            return _start_refusal(409, "location-unavailable")
+        if code is not None:
+            return _start_refusal(preview_location.MESSAGES[code][0], code)
         return self.start_thumbnail_move(body)
 
     def start_thumbnail_move(self, body):
@@ -300,6 +295,10 @@ class ThumbnailMoveMixin:
     def _move_hold(self, job, plan, state):
         """Phase 3: bump the generation, write the journal, make the target."""
         preview_store.bump_generation()
+        # Again here, before the journal or a folder is made (round 4).
+        code = plan_still_safe(plan)
+        if code is not None:
+            raise preview_location.NotAllowed(code)
         if plan.to_folder:
             folder = plan.target["path"]
             preview_location.require_allowed(folder)
@@ -336,7 +335,9 @@ class ThumbnailMoveMixin:
                 # Stores that do not exist yet are made by this job only:
                 # after a crash everything in them goes (B4).
                 "created_dirs": [
-                    s.new_store for s in plan.sources if not os.path.isdir(s.new_store)
+                    s.new_store
+                    for s in plan.sources
+                    if not os.path.lexists(s.new_store)
                 ],
                 "created_folder": state["created_folder"],
                 "install": plan.install,
@@ -353,6 +354,8 @@ class ThumbnailMoveMixin:
         destination = Path(source.new_store).joinpath(*relative)
         within = _store_within(source)
         try:
+            # Before anything below the store is looked up (round 4).
+            files.refuse_links(source.new_store, relative[:-1])
             if not os.path.isdir(destination.parent):
                 base = Path(source.new_store)
                 if not base.is_dir():
@@ -603,10 +606,10 @@ class ThumbnailMoveMixin:
         if root is None:
             self.logger.warning(f"Leaving {store} as it is: not a known store")
             return True
+        if not files._confined(store, root) or preview_location.is_link_like(store):
+            return True  # never through a link; nothing of ours there
         if not store.exists():
             return True
-        if preview_location.is_link_like(store) or not files._confined(store, root):
-            return True  # never through a link; nothing of ours there
         complete = True
         removed = 0
         for current, dirs, names in os.walk(store):
@@ -674,6 +677,21 @@ def _store_within(source):
     if source.key:
         return files.StoreRoot.folder(os.path.dirname(source.new_store))
     return files.StoreRoot.of_source(source.root)
+
+
+def plan_still_safe(plan):
+    """The refusal code for a reviewed plan whose folders changed since the
+    review, else None (#685): the target folder is still allowed where it
+    resolved, and no new store is a link or has one on the way (round 4)."""
+    if plan.to_folder and not target_still_allowed(
+        plan.target["path"], plan.target_resolved
+    ):
+        return "location-not-allowed"
+    for source in plan.sources:
+        base = plan.target["path"] if plan.to_folder else source.root
+        if move_plan.store_linked(base, source.new_store):
+            return "location-linked-store"
+    return None
 
 
 def target_still_allowed(path, reviewed):

@@ -153,27 +153,41 @@ def _is_network(path):
     return False
 
 
-def _existing_real(path):
+def _existing_real(path, base=None):
     """*path* or its nearest existing ancestor that is not a link (#685: a
-    linked key folder never decides which disk is measured)."""
-    current = Path(os.path.abspath(path))
+    linked key folder never decides which disk is measured). Looked at top
+    down from *base* (its parent by default) with lstat only, so nothing is
+    looked up through a link (round 4); a *base* not there yet gives way to
+    its nearest existing, unlinked ancestor."""
+    path = os.path.abspath(path)
+    base = os.path.dirname(path) if base is None else os.path.abspath(base)
+    current = preview_location.walk_down(base, path)[0]
+    if current != Path(base):
+        return current
     while current.parent != current and (
-        not current.exists() or preview_location.is_link_like(current)
+        not os.path.lexists(current) or preview_location._linked(current)
     ):
         current = current.parent
     return current
 
 
-def _volume(path):
-    current = _existing_real(path)
+def store_linked(base, store):
+    """Whether the store *store* below *base* (the thumbnail folder, or a
+    source for its own store) is a link or has one on the way, looked at
+    top down without following anything."""
+    return preview_location.first_link(base, store) is not None
+
+
+def _volume(path, base=None):
+    current = _existing_real(path, base)
     try:
         return os.stat(current).st_dev
     except OSError:
         return None
 
 
-def _free(path):
-    current = _existing_real(path)
+def _free(path, base=None):
+    current = _existing_real(path, base)
     try:
         return shutil.disk_usage(current).free
     except OSError:
@@ -421,6 +435,10 @@ class ThumbnailMovePlanMixin:
                 new_store = os.path.join(target_path, key)
             else:
                 new_store = str(preview_store.source_folder(root))
+            # A store already there as a link (back inside the folder too)
+            # is refused before anything follows it (#685 round 4).
+            if store_linked(target_path or root, new_store):
+                return "location-linked-store"
             scan = None
             if old_store:
                 scan = files.scan_store(old_store, root)

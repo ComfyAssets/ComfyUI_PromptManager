@@ -149,9 +149,10 @@ class ThumbnailPruneMixin:
         removed = failed = 0
         store = Path(store)
         root = files.StoreRoot.folder(os.path.dirname(store))
-        if not store.is_dir() or preview_location.is_link_like(store):
-            return 0, 0
+        # Confined first: never a following call through a linked key.
         if not files._confined(store, root):
+            return 0, 0
+        if preview_location.is_link_like(store) or not store.is_dir():
             return 0, 0
         for current, dirs, names in os.walk(store):
             dirs[:] = [
@@ -177,7 +178,7 @@ class ThumbnailPruneMixin:
     @staticmethod
     def _forget_key(folder, key, store):
         """Drop *key* from the marker once its folder is gone."""
-        if os.path.exists(store):
+        if os.path.lexists(store):
             return
 
         def forget(marker):

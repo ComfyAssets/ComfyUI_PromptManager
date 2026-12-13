@@ -34,6 +34,7 @@ import unicodedata
 import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from . import thumbnail_roots
 
@@ -118,6 +119,11 @@ MESSAGES = {
         "This folder contains an image source. Choose a folder beside it instead.",
     ),
     "location-same": (400, "Thumbnails are already stored here."),
+    "location-linked-store": (
+        409,
+        "A folder Prompt Manager would use inside it is a link. Remove the link "
+        "or choose another folder.",
+    ),
     "location-inside-current": (
         400,
         "This folder is inside the thumbnail folder in use. Choose a folder "
@@ -332,6 +338,48 @@ def is_link_like(path):
         return True
     is_junction = getattr(os.path, "isjunction", None)
     return bool(is_junction and is_junction(path))
+
+
+def walk_down(base, path):
+    """``(deepest, linked)`` on the way from the trusted folder *base* down
+    to *path* (#685 round 4), never through a link: one lstat per component
+    below *base*, top down, so no component is looked up through a link
+    above it. ``deepest`` is the last existing component checked (*base*
+    when none below it exists); ``linked`` the first that is a link, a
+    junction or cannot be checked (a link back inside the folder too), else
+    None. A *path* not below *base* by its text counts as linked."""
+    base_text = os.path.abspath(str(base))
+    path_text = os.path.abspath(str(path))
+    try:
+        relative = os.path.relpath(path_text, base_text)
+    except ValueError:  # another drive
+        return Path(base_text), Path(path_text)
+    if relative == os.curdir:
+        return Path(base_text), None
+    parts = Path(relative).parts
+    if not parts or parts[0] == os.pardir or os.path.isabs(relative):
+        return Path(base_text), Path(path_text)
+    current = Path(base_text)
+    for part in parts:
+        below = current / part
+        try:
+            if is_link_like(below):
+                return current, below
+            info = os.lstat(below)
+        except FileNotFoundError:
+            return current, None
+        except (OSError, ValueError):
+            return current, below
+        current = below
+        if not stat_module.S_ISDIR(info.st_mode):
+            break
+    return current, None
+
+
+def first_link(base, path):
+    """The first link (or uncheckable component) below *base* on the way
+    to *path*, else None; see :func:`walk_down`."""
+    return walk_down(base, path)[1]
 
 
 # ── confinement (#685) ───────────────────────────────────────────────

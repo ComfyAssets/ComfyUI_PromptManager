@@ -484,11 +484,24 @@ class TestLinkedMetadataIsNeverFollowed(MoveCase):
             key.symlink_to(elsewhere, target_is_directory=True)
         except OSError:
             self.skipTest("symlinks not permitted")
-        with PathSpy(elsewhere) as spy:
-            self.assertEqual(move_plan._existing_real(key / "a"), self.folder)
-            move_plan._free(str(key / "a"))
-            move_plan._volume(str(key / "a"))
-        self.assertEqual(spy.calls, [])
+        # Round 4: the spy covers the link's own spelling and everything
+        # below it, so a call that follows the link is caught too; only an
+        # lstat of the link itself is allowed.
+        statvfs = getattr(os, "statvfs", None)
+        with PathSpy(elsewhere, key) as spy:
+            with ExitStack() as stack:
+                if statvfs is not None:  # shutil.disk_usage on POSIX
+                    stack.enter_context(
+                        patch.object(os, "statvfs", spy._wrap("os.statvfs", statvfs))
+                    )
+                for path in (key, key / "a"):
+                    self.assertEqual(
+                        move_plan._existing_real(path, self.folder), self.folder
+                    )
+                    move_plan._free(str(path), self.folder)
+                    move_plan._volume(str(path), self.folder)
+        following = [call for call in spy.calls if call != ("os.lstat", str(key))]
+        self.assertEqual(following, [])
 
     def test_a_linked_lock_is_looked_at_with_lstat(self):
         self.folder.mkdir()
