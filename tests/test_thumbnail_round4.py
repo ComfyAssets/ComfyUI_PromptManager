@@ -3,8 +3,10 @@
 - A startup check that did not finish keeps the folder pending: the full
   startup rules run again before it is ever available.
 - A key folder that is a link is refused before anything follows it.
+- Recovery never walks through a link a journal names.
 """
 
+import json
 import os
 import sys
 import unittest
@@ -232,6 +234,62 @@ class TestALinkedKeyFolderIsRefused(MoveCase):
             ThumbnailPruneMixin._forget_key(str(self.folder), "output-0123abcd", key)
         self.assertEqual(spy.following(), [])
         self.assertTrue((elsewhere / "a_thumb.webp").is_file())
+
+
+class TestRecoveryNeverWalksThroughALink(MoveCase):
+    """Item 3: a store or created folder a journal names that is a link is
+    refused before isdir or a walk; the recovery stays incomplete."""
+
+    def recover(self, target, entry, *watched):
+        self.journal.parent.mkdir(parents=True, exist_ok=True)
+        self.journal.write_text(
+            json.dumps(
+                {
+                    "state": "copying",
+                    "to": target,
+                    "stores": [str(entry)],
+                    "created_dirs": [str(entry)],
+                }
+            ),
+            encoding="utf-8",
+        )
+        self.api._move_recovered = False
+        with FollowSpy(entry, *watched) as spy:
+            with self.assertLogs(self.api.logger, "WARNING") as logs:
+                self.api.recover_thumbnail_move()
+        self.assertEqual(spy.following(), [])
+        self.assertTrue(any("incomplete" in line for line in logs.output))
+        self.assertTrue(self.journal.exists())
+
+    @needs_symlinks
+    def test_a_linked_key_folder_is_refused(self):
+        self.folder.mkdir()
+        pl.init_folder(str(self.folder), created_by_pm=True)
+        sibling = self.folder / "other-0123abcd"
+        make_png(sibling / "a_thumb.webp", size=(4, 4))
+        (sibling / "a.pm-move-0123abcd.tmp").write_bytes(b"t")
+        key = self.folder / "output-0123abcd"
+        link_dir(self, key, sibling)
+        self.recover({"mode": "folder", "path": str(self.folder)}, key, sibling)
+        self.assertTrue((sibling / "a_thumb.webp").is_file())
+        self.assertTrue((sibling / "a.pm-move-0123abcd.tmp").is_file())
+
+    @needs_symlinks
+    def test_a_linked_source_store_is_refused(self):
+        import shutil
+
+        shutil.rmtree(self.old_store)
+        elsewhere = Path(self.tmpdir) / "elsewhere"
+        make_png(elsewhere / "a_thumb.webp", size=(4, 4))
+        (elsewhere / "a.pm-move-0123abcd.tmp").write_bytes(b"t")
+        link_dir(self, self.old_store, elsewhere)
+        # The switch to the folder happened: the journal is not yet true.
+        preview_store.configure(
+            {"mode": "folder", "path": str(self.folder), "id": "x"}, check=False
+        )
+        self.recover({"mode": "source", "path": None}, self.old_store, elsewhere)
+        self.assertTrue((elsewhere / "a_thumb.webp").is_file())
+        self.assertTrue((elsewhere / "a.pm-move-0123abcd.tmp").is_file())
 
 
 if __name__ == "__main__":

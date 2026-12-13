@@ -71,7 +71,7 @@ class ThumbnailMoveRecoveryMixin:
         complete = True
         for store in journal.get("stores") or []:
             root = self._journal_store_root(store, folder)
-            if root is None:
+            if root is None or _linked_store(store, root):
                 complete = False  # not a store this move could have made
                 continue
             if not os.path.isdir(store) or not files._confined(store, root):
@@ -79,7 +79,7 @@ class ThumbnailMoveRecoveryMixin:
             self._remove_named(store, root, files.MOVE_TEMP.search)
         for created in reversed(journal.get("created_dirs") or []):
             root = self._journal_store_root(created, folder)
-            if root is None:
+            if root is None or _linked_store(created, root):
                 complete = False
                 continue
             if not os.path.isdir(created) or not files._confined(created, root):
@@ -323,3 +323,16 @@ def _may_touch(setting):
     if setting.problem == preview_store.NOT_ALLOWED:
         return False
     return preview_location.allowed_folder(setting.path) is not None
+
+
+def _linked_store(store, root):
+    """Whether a store a journal names is a link (or cannot be checked) or
+    has one below its store root, looked at with lstat only, before isdir
+    or a walk (#685 round 4): a link is never walked, even one back inside
+    the folder."""
+    try:
+        if preview_location.first_link(root.base, store) is not None:
+            return True
+        return preview_location.is_link_like(store)
+    except (OSError, ValueError):
+        return True
