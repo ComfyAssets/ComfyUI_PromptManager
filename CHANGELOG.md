@@ -6,7 +6,19 @@ Thank you to everyone whose pull requests are part of these releases. They are n
 
 ## Unreleased
 
-- **🔒 Thumbnail folder**: the folder that holds thumbnails is now the default folder or a folder you name inside a folder listed in `PROMPT_MANAGER_THUMBNAIL_ROOTS`; the page no longer takes a free folder path. Network paths are refused, the folder's marker file no longer records your folder paths, and the routes that move thumbnails accept only requests from the Prompt Manager page. A folder of your own chosen before this version shows originals until you list the folder that holds it and restart, or move the thumbnails to the default folder ([#685](https://github.com/ComfyAssets/ComfyUI_PromptManager/issues/685))
+### Security
+
+These changes were made at the request of the Comfy Registry security review.
+
+- **🔒 Thumbnail folder**: the folder that holds thumbnails is chosen from allowed locations only: the default folder next to your library, or a folder you name inside a folder listed in the new `PROMPT_MANAGER_THUMBNAIL_ROOTS` setting. System no longer takes a typed folder path ([#685](https://github.com/ComfyAssets/ComfyUI_PromptManager/issues/685))
+- **🌐 Network folders refused**: thumbnails can no longer be kept on a network share, mapped drives included ([#685](https://github.com/ComfyAssets/ComfyUI_PromptManager/issues/685))
+- **📄 No host paths in the marker**: the thumbnail folder's `.promptmanager-thumbnails.json` no longer records your folder paths or file ids, and older markers are rewritten without them ([#685](https://github.com/ComfyAssets/ComfyUI_PromptManager/issues/685))
+- **🛡️ Requests from the page only**: the requests that choose, move or start thumbnail work are accepted only from the Prompt Manager page itself ([#685](https://github.com/ComfyAssets/ComfyUI_PromptManager/issues/685))
+
+### Upgrading
+
+- Only installs whose Thumbnail location is "One folder" with a path you typed are affected. That folder is not used until you allow it, and System says so; images show their originals meanwhile. Either list the folder that holds it in `PROMPT_MANAGER_THUMBNAIL_ROOTS` and restart ComfyUI (the README shows how on Windows, Linux, systemd and Docker), or switch to the default folder or "Inside each source" in System › Sources & scans; thumbnails are then made again and the old folder is left as it is.
+- A folder on a network share, mapped drives included, can't be allowed: switch to the default folder or to a folder on a local drive.
 
 ## v3.8.0 (Old pages removed, Tag cleanup, AVIF)
 
