@@ -62,7 +62,7 @@ test('the row moves thumbnails into one folder and back', async ({ page, request
     await row.getByRole('radio', { name: /One folder/ }).check();
     await expect(row.getByLabel('Location', { exact: true })).toBeEnabled();
     await expect(row.getByLabel('Location', { exact: true })).toHaveValue('default');
-    await expect(row.getByLabel('Location', { exact: true }).locator('option:checked')).toHaveText(/^Default folder, .*default-thumbs$/);
+    await expect(row.getByLabel('Location', { exact: true }).locator('option:checked')).toHaveText(/^Default folder, .*data[\\/]thumbnails$/);
     await expect(row.getByLabel('Folder name')).toBeHidden();
     await expect(row.locator('#location-roots-hint')).toBeHidden();
     await expect(row.locator('#location-status')).toHaveText(/^Now: inside each source\. The suggested folder is next to your library/);
@@ -81,7 +81,7 @@ test('the row moves thumbnails into one folder and back', async ({ page, request
     await served;
 
     await openSources(page);
-    await expect(block(page).locator('#location-status')).toHaveText(/^Now: one folder, .*default-thumbs\. Using the default folder/);
+    await expect(block(page).locator('#location-status')).toHaveText(/^Now: one folder, .*data[\\/]thumbnails\. Using the default folder/);
     await block(page).getByRole('radio', { name: /Inside each source/ }).check();
     await moveFromRow(page);
     const back = await files(request);
@@ -122,7 +122,7 @@ test('with no folder listed the row names the variable and offers the default on
     await expect(row.locator('#location-roots-hint')).toHaveText('To keep thumbnails in another folder, list the folder '
         + 'that holds it in PROMPT_MANAGER_THUMBNAIL_ROOTS and restart ComfyUI.');
     await row.getByRole('radio', { name: /One folder/ }).check();
-    await expect(row.getByLabel('Location', { exact: true }).locator('option')).toHaveText([/^Default folder, .*default-thumbs$/]);
+    await expect(row.getByLabel('Location', { exact: true }).locator('option')).toHaveText([/^Default folder, .*data[\\/]thumbnails$/]);
     await expect(row.getByLabel('Folder name')).toBeHidden();
     await expect(row.getByRole('button', { name: 'Review move…' })).toHaveAttribute('aria-disabled', 'false');
 });

@@ -6,9 +6,10 @@ is the default folder or one folder directly inside a listed root; a request
 names a root by its id and a folder name, never a path
 (``preview_location.allowed_folder`` decides).
 
-A listed root is usable when it is spelled as an absolute local or mapped
-drive path (no network or device form), exists as a real folder (not a
-link) and resolves with ``os.path.realpath``. The list is read once, on
+A listed root is usable when it is an absolute local path, exists as a real
+folder (not a link) and resolves with ``os.path.realpath``. Thumbnails never
+live on a network share, mapped drives included (``on_network_share``, the
+one decision point). The list is read once, on
 first use; an unusable entry is logged then and ignored.
 
 This module imports nothing of the package, so the rules in
@@ -31,6 +32,8 @@ ROOT_ID_LENGTH = 12
 # One folder name; long enough for any sensible name, short for Windows.
 NAME_LIMIT = 64
 FILE_ATTRIBUTE_REPARSE_POINT = 0x400
+DRIVE_REMOTE = 4  # GetDriveTypeW: a mapped network drive
+
 
 RESERVED = re.compile(r"^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$", re.IGNORECASE)
 BAD_CHARS = re.compile(r'[<>:"|?*\x00-\x1f]')
@@ -113,10 +116,58 @@ def _root_problem(entry):
             return "not a folder"
     except (OSError, ValueError):
         return "not an existing folder"
-    # A mapped drive resolves to its share on Windows: that is the operator's
-    # choice, so the resolved form is not checked here. A thumbnail folder
-    # must then resolve inside it (preview_location.allowed_folder).
+    resolved = os.path.realpath(entry)
+    if on_network_share(entry, resolved):
+        return "on a network share (thumbnails cannot live on a network share)"
     return None
+
+
+def is_remote_drive(path):
+    """Windows: whether *path* is on a mapped network drive (its drive type
+    is remote). False elsewhere and when it cannot be told."""
+    if os.name != "nt":
+        return False
+    drive = ntpath.splitdrive(os.path.abspath(path))[0]
+    if len(drive) != 2 or drive[1] != ":":
+        return False
+    try:
+        import ctypes
+
+        return ctypes.windll.kernel32.GetDriveTypeW(drive + "\\") == DRIVE_REMOTE
+    except (AttributeError, OSError):
+        return False
+
+
+def on_network_share(spelled, resolved):
+    """THE decision point for network shares (maintainer ruling 2026-12-12,
+    #685): thumbnails never live on one, mapped drives included. True when
+    the spelling or its resolved form is a network or device path, or the
+    spelling is on a remote (mapped) drive. Used for listed roots and for
+    every thumbnail folder, the one in config.json included."""
+    return (
+        is_network_path(spelled)
+        or is_network_path(resolved)
+        or is_device_path(resolved)
+        or is_remote_drive(spelled)
+    )
+
+
+def root_still_usable(root):
+    """Whether a root is still the real folder it was at startup: its
+    spelling is not a link and resolves to the same path. Checked at each
+    use, not only when the list was read."""
+    try:
+        if _is_link_like(root.spelling):
+            return False
+        if not stat_module.S_ISDIR(os.lstat(root.spelling).st_mode):
+            return False
+        resolved = os.path.realpath(root.spelling)
+    except (OSError, ValueError):
+        return False
+    if on_network_share(root.spelling, resolved):
+        return False
+
+    return os.path.normcase(resolved) == os.path.normcase(root.path)
 
 
 def load_roots(environ=None):
@@ -148,6 +199,11 @@ def roots():
     if _roots is None:
         _roots = load_roots()
     return _roots
+
+
+def loaded_roots():
+    """The roots if they were read already, else none (never reads)."""
+    return _roots or ()
 
 
 def reset_roots(environ=None):

@@ -85,15 +85,15 @@ class ThumbnailLocationMixin:
             contained.append(library_location.config_location()[1])
         except Exception:  # no data folder can be decided
             self.logger.debug("No library folder for the thumbnail check")
-        setting = preview_store.setting()
         return preview_location.Context(
             roots=self._all_source_roots(),
             contained=tuple(contained),
             node_folder=NODE_FOLDER,
             default_path=default_path(),
-            current_path=(
-                setting.path if setting.mode == preview_store.FOLDER_MODE else None
-            ),
+            # A folder in use that is not allowed is compared by text only,
+            # never resolved or looked at (#685).
+            current_path=preview_store.trusted_folder(),
+            rejected_path=preview_store.rejected_folder(),
         )
 
     def use_preview_location(self):
@@ -104,9 +104,12 @@ class ThumbnailLocationMixin:
         from ..config import PromptManagerConfig
 
         try:
+            # Text only: the allowed-folder rule and every check that looks
+            # at the folder run later, off the import (#685).
             return preview_store.configure(
-                PromptManagerConfig.THUMBNAIL_LOCATION, check=False
+                PromptManagerConfig.THUMBNAIL_LOCATION, check=False, verify=False
             )
+
         except Exception:
             self.logger.warning("The thumbnail location is unusable", exc_info=True)
             preview_store.mark_invalid()
@@ -118,6 +121,7 @@ class ThumbnailLocationMixin:
         folder location unavailable (``invalid``), never the sources."""
         from ..config import PromptManagerConfig
 
+        thumbnail_roots.roots()  # read (and logged) here, off the server loop
         try:
             value = PromptManagerConfig.THUMBNAIL_LOCATION
             parsed = preview_location.parse_location(value)
@@ -137,8 +141,11 @@ class ThumbnailLocationMixin:
             return preview_store.current()
         if location.problem == preview_store.NOT_ALLOWED:
             self.logger.warning(
-                "The thumbnail folder is not an allowed folder: originals are "
-                "shown and nothing is written there. List its parent folder in "
+                "A security update limits where thumbnails may be kept: the "
+                f"thumbnail folder {location.path} is not an allowed folder, so "
+                "originals are shown and nothing is written there. Network "
+                "shares, mapped drives included, can't hold thumbnails. List its "
+                "parent folder in "
                 f"{thumbnail_roots.ROOTS_ENV} and restart, or move the "
                 "thumbnails to the default folder or inside each source "
                 "(System › Sources & scans)."
@@ -174,12 +181,14 @@ def _roots_payload(location):
     """The listed roots and the folder in use as ``root`` and ``name``
     (None when it is not allowed: the page then says why and how to fix it
     from ``problem`` and ``path``)."""
+    # The roots as read at startup: nothing is looked at on the server loop.
+    listed = thumbnail_roots.loaded_roots()
     root = name = None
     if location.path and location.problem != preview_store.NOT_ALLOWED:
-        root, name = preview_location.describe_folder(location.path)
+        root, name = preview_location.describe_folder(location.path, roots=listed)
     return {
         # As the operator listed them: the folder is built from this spelling.
-        "roots": [{"id": r.id, "path": r.spelling} for r in thumbnail_roots.roots()],
+        "roots": [{"id": r.id, "path": r.spelling} for r in listed],
         "roots_env": thumbnail_roots.ROOTS_ENV,
         "root": root,
         "name": name,

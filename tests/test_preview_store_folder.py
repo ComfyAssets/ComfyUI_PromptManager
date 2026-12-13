@@ -23,10 +23,12 @@ try:
     from tests.test_thumbnail_auto import AutoThumbnailCase, _entry, WAIT
     from tests.test_api_images import make_png
     from tests.thumbnail_roots_fixture import allow_thumbnail_parents
+    from tests.thumbnail_roots_fixture import same_origin
 except ImportError:  # discovered with tests/ as the top-level directory
     from test_thumbnail_auto import AutoThumbnailCase, _entry, WAIT
     from test_api_images import make_png
     from thumbnail_roots_fixture import allow_thumbnail_parents
+    from thumbnail_roots_fixture import same_origin
 
 from py.api import preview_location, preview_store, thumbnail_settings  # noqa: E402
 
@@ -263,7 +265,9 @@ class TestUnavailableFolder(FolderModeCase):
             ("POST", "/prompt_manager/jobs/thumbnails", {"mode": "missing"}),
         ):
             with self.subTest(url=url):
-                resp = await self.client.request(method, url, json=body)
+                resp = await self.client.request(
+                    method, url, json=body, headers=same_origin(self.client)
+                )
                 self.assertEqual(resp.status, 409)
                 self.assertEqual((await resp.json())["code"], "location-unavailable")
 

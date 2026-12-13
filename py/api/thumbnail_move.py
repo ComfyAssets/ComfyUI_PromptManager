@@ -20,6 +20,7 @@ Moving away from a thumbnail folder also removes the previews of this
 install's sources that are no longer listed (Q320-8: remove).
 """
 
+import asyncio
 import functools
 import os
 import time
@@ -52,6 +53,20 @@ except ImportError:  # tests import the package top-level
     from utils.parallel import map_parallel
 
 
+_START_TEXT = {
+    "plan-stale": "The review is out of date. Review the move again.",
+    "confirmation-required": "Confirm that Prompt Manager may create its folders "
+    "there.",
+}
+
+
+def _start_refusal(status, code):
+    text = _START_TEXT.get(code) or preview_location.message(code)[1]
+    return web.json_response(
+        {"success": False, "code": code, "error": text}, status=status
+    )
+
+
 class ThumbnailMoveMixin:
     """Start and run the move job; the removal of old copies."""
 
@@ -70,13 +85,32 @@ class ThumbnailMoveMixin:
             return 409, "plan-stale"
         if plan.confirm_required and body.get("confirmed") is not True:
             return 400, "confirmation-required"
-        if plan.to_folder and not target_still_allowed(
-            plan.target["path"], plan.target_resolved
-        ):
-            # Checked again: the filesystem may have changed since the review
-            # (a link swapped in for the folder, #685).
-            return 400, "location-not-allowed"
         return plan
+
+    async def start_thumbnail_move_checked(self, body):
+        """Start the move once its folder passed the rule again (#685): the
+        filesystem may have changed since the review (a link swapped in for
+        the folder). The check runs on a worker, bounded; the plan's
+        freshness and admission are checked again on the loop before the job
+        is committed (``start_thumbnail_move``)."""
+        taken = self._take_move_plan(body)
+        if isinstance(taken, tuple):
+            return _start_refusal(*taken)
+        if taken.to_folder:
+            try:
+                still = await asyncio.wait_for(
+                    self._run_in_executor(
+                        target_still_allowed,
+                        taken.target["path"],
+                        taken.target_resolved,
+                    ),
+                    preview_location.VALIDATION_TIMEOUT,
+                )
+            except asyncio.TimeoutError:
+                return _start_refusal(409, "location-unavailable")
+            if not still:
+                return _start_refusal(400, "location-not-allowed")
+        return self.start_thumbnail_move(body)
 
     def start_thumbnail_move(self, body):
         """Start the move job (sync, on the loop); raises JobBusy. Returns
@@ -95,18 +129,7 @@ class ThumbnailMoveMixin:
             )
         taken = self._take_move_plan(body)
         if isinstance(taken, tuple):
-            status, code = taken
-            text = {
-                "plan-stale": "The review is out of date. Review the move again.",
-                "confirmation-required": "Confirm that Prompt Manager may "
-                "create its folders there.",
-                "location-not-allowed": preview_location.message(
-                    "location-not-allowed"
-                )[1],
-            }[code]
-            return web.json_response(
-                {"success": False, "code": code, "error": text}, status=status
-            )
+            return _start_refusal(*taken)
         plan = taken
         self._move_plans.pop(plan.token, None)
         return self._jobs.start(
@@ -228,7 +251,8 @@ class ThumbnailMoveMixin:
             )
             return
         await self._remove_old_copies(job, plan)
-        if plan.from_folder and not old_folder_allowed(plan.old):
+        left_old = plan.from_folder and not plan.old_trusted
+        if left_old:
             job.log_line(
                 f"The old thumbnail folder {plan.old.path} was left as it is: it "
                 "is not an allowed thumbnail folder. Its thumbnails are made "
@@ -241,11 +265,13 @@ class ThumbnailMoveMixin:
         parts = [f"{_number(moved)} moved"]
         if errors:
             parts.append(_plural(errors, "error"))
-        parts.append(
-            "old copies removed"
-            if not job.scope.get("cleanup_left")
-            else "some old copies are removed at the next start"
-        )
+        if left_old:
+            # Nothing was removed there (#685): say so, never "removed".
+            parts.append("the old folder was left in place")
+        elif job.scope.get("cleanup_left"):
+            parts.append("some old copies are removed at the next start")
+        else:
+            parts.append("old copies removed")
         self._end_move(
             job, "finished", f"Thumbnails moved to {where}: " + " · ".join(parts) + "."
         )
@@ -336,10 +362,10 @@ class ThumbnailMoveMixin:
                     files._make_folders(
                         base.parent, (base.name,), created, within=within
                     )
-                    state["created"].extend(created)
+                    state["created"].extend((path, within) for path in created)
                 created = []
                 files._make_folders(base, relative[:-1], created, within=within)
-                state["created"].extend(created)
+                state["created"].extend((path, within) for path in created)
             # Also when the folders already exist (Codex P1 on #592).
             files.refuse_links(source.new_store, relative[:-1])
             outcome = files.copy_one(
@@ -347,13 +373,13 @@ class ThumbnailMoveMixin:
                 destination,
                 size,
                 mtime_ns,
-                state["created"],
+                [],
                 within=within,
             )
         except files.CopyFailed as error:
             return "errors", str(error)
         if outcome == "moved":
-            state["written"].append(str(destination))
+            state["written"].append((str(destination), within))
             return "moved", "Copied and checked"
         return "skipped", "Already there"
 
@@ -366,19 +392,24 @@ class ThumbnailMoveMixin:
     def _move_rollback(self, plan, state):
         """Remove what this job wrote (files, folders it made, a folder and
         marker it created) and the journal: nothing changed."""
-        for path in state["written"]:
-            files.remove_file(path)
-        for folder in reversed(state["created"]):
-            files.remove_empty_folders(folder, within=_created_within(plan, folder))
+        # Each path is checked against its store root before it goes (#685).
+        for path, within in state["written"]:
+            if files._confined(path, within):
+                files.remove_file(path)
+        for folder, within in reversed(state["created"]):
+            files.remove_empty_folders(folder, within=within)
         if plan.to_folder and state.get("created_folder"):
             folder = plan.target["path"]
+            root = files.StoreRoot.folder(folder)
             try:
+                root.check(folder)
                 names = os.listdir(folder)
-            except OSError:
+            except (OSError, preview_location.NotAllowed):
                 names = None
             if names is not None and set(names) <= {preview_location.MARKER_NAME}:
-                _remove(preview_location.marker_path(folder))
-                files.remove_empty_folders(folder, within=folder)
+                if files._confined(preview_location.marker_path(folder), root):
+                    _remove(preview_location.marker_path(folder))
+                files.remove_empty_folders(folder, within=root)
         _remove(move_plan.journal_path())
 
     def _move_switch(self, plan):
@@ -387,7 +418,7 @@ class ThumbnailMoveMixin:
         from ..config import PromptManagerConfig
         from ..config_store import get_config_store
 
-        old_allowed = plan.from_folder and old_folder_allowed(plan.old)
+        old_allowed = plan.from_folder and plan.old_trusted
         entry = {
             "from": plan.old.mode,
             # A folder that may not hold thumbnails is left as it is (#685).
@@ -491,7 +522,7 @@ class ThumbnailMoveMixin:
         stores = [
             store for store in entry.get("stores") or [] if isinstance(store, str)
         ]
-        if folder and preview_location.allowed_folder(folder) is None:
+        if folder and not self._cleanup_folder_allowed(folder):
             # Never written to or removed from (#685): forgotten, left as is.
             self.logger.warning(
                 f"Leaving the old thumbnail folder {folder} as it is: it is not "
@@ -527,25 +558,51 @@ class ThumbnailMoveMixin:
             if not marker["keys"] and marker.get("created_by_pm"):
                 names = set(os.listdir(folder))
                 rest = {n for n in names if not files.is_os_metadata(n)}
-                if rest <= {preview_location.MARKER_NAME}:
+                root = files.StoreRoot.folder(folder)
+                if rest <= {preview_location.MARKER_NAME} and files._confined(
+                    preview_location.marker_path(folder), root
+                ):
                     _remove(preview_location.marker_path(folder))
-                    files.remove_empty_folders(folder, within=folder)
+                    files.remove_empty_folders(folder, within=root)
         return complete
 
-    def _remove_store(self, store, folder, job):
-        """Remove the previews and temps of one old store; True when done."""
-        store = Path(store)
+    def _cleanup_folder_allowed(self, folder):
+        """An old thumbnail folder a cleanup may touch: never the folder in
+        use when it is not trusted (by text, nothing looked at), else one the
+        rule allows."""
+        rejected = preview_store.rejected_folder()
+        if rejected and os.path.normcase(rejected) == os.path.normcase(folder):
+            return False
+        return preview_location.allowed_folder(folder) is not None
+
+    def _store_root(self, store, folder):
+        """The store root an old store belongs to (#685), or None: a key
+        folder directly in an allowed old thumbnail folder, or the own
+        ``thumbnails`` folder of a source this install lists. Decided by
+        text before anything is looked at."""
         if folder:
-            # A key folder directly in the old thumbnail folder, nothing else.
             if not preview_location.valid_key(store.name) or os.path.normcase(
                 str(store.parent)
             ) != os.path.normcase(str(folder)):
-                return True
-        elif store.name != "thumbnails":
-            return True  # a hand-edited entry never names another folder
+                return None
+            return files.StoreRoot.folder(folder)
+        for source in self._all_source_roots():
+            root = files.StoreRoot.of_source(source)
+            if os.path.normcase(root.base) == os.path.normcase(str(store)):
+                return root
+        return None
+
+    def _remove_store(self, store, folder, job):
+        """Remove the previews and temps of one old store; True when done.
+        A store that is not verifiably ours is left untouched (and done)."""
+        store = Path(store)
+        root = self._store_root(store, folder)
+        if root is None:
+            self.logger.warning(f"Leaving {store} as it is: not a known store")
+            return True
         if not store.exists():
             return True
-        if preview_location.is_link_like(store):
+        if preview_location.is_link_like(store) or not files._confined(store, root):
             return True  # never through a link; nothing of ours there
         complete = True
         removed = 0
@@ -560,6 +617,8 @@ class ThumbnailMoveMixin:
                         continue
                     if exit_signal.requested():
                         return False  # exiting: the next start finishes it
+                    if not files._confined(path, root):
+                        continue
                     if files.remove_file(path):
                         removed += 1
                     else:
@@ -582,7 +641,7 @@ class ThumbnailMoveMixin:
                                 f"In use by another program; removed at the next "
                                 f"start: {store.name}/{relative}",
                             )
-        files.remove_empty_folders(store, within=folder or store)
+        files.remove_empty_folders(store, within=root)
         if job is not None and removed:
             job.log_line(f"Removed {_number(removed)} old files from {store.name}")
         return complete
@@ -606,21 +665,12 @@ class ThumbnailMoveMixin:
 
 
 def _store_within(source):
-    """The folder a source's new store must stay inside: the thumbnail
-    folder (folder mode) or the source's own ``thumbnails`` folder."""
+    """The store root a source's new store belongs to, named explicitly
+    (#685): the thumbnail folder (folder mode, the source has a key) or the
+    source's own ``thumbnails`` folder (source mode)."""
     if source.key:
-        return os.path.dirname(source.new_store)
-    return source.new_store
-
-
-def _created_within(plan, folder):
-    """The store root a folder the move made belongs to."""
-    if plan.to_folder:
-        return plan.target["path"]
-    for source in plan.sources:
-        if preview_location.is_inside(folder, source.new_store):
-            return source.new_store
-    return folder  # not a store folder: refused by the helper
+        return files.StoreRoot.folder(os.path.dirname(source.new_store))
+    return files.StoreRoot.of_source(source.root)
 
 
 def target_still_allowed(path, reviewed):
@@ -635,11 +685,6 @@ def target_still_allowed(path, reviewed):
         return not preview_location.is_link_like(path)
     except OSError:
         return False
-
-
-def old_folder_allowed(old):
-    """Whether the folder a move leaves may still be written to."""
-    return bool(old.path) and preview_location.allowed_folder(old.path) is not None
 
 
 def plan_parent_missing(store):

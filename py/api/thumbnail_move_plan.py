@@ -210,6 +210,9 @@ class MovePlan:
     # The target folder resolved when it was reviewed (#685): the start
     # checks that it still resolves there.
     target_resolved: str | None = None
+    # Whether the folder moved away from passed the allowed-folder rule; a
+    # folder that did not is never written to or removed from (#685).
+    old_trusted: bool = False
 
     @property
     def to_folder(self):
@@ -322,6 +325,7 @@ class ThumbnailMovePlanMixin:
     def _build_move_plan(self, target):
         """``(plan, payload)`` or a refusal code (blocking)."""
         old = preview_store.setting()
+        old_trusted = preview_store.trusted_folder() is not None
         location = preview_store.current()
         install = old.install or str(uuid.uuid4())
         target_path = resolved = None
@@ -330,7 +334,15 @@ class ThumbnailMovePlanMixin:
             # The server builds the folder from the root id and name, and
             # resolves it: never a path from the request (#685).
             built = preview_location.folder_for_request(target)
+            # A folder in use that is not allowed is compared by text first,
+            # so nothing below it (a listed root included) is looked at.
+            overlap = built and preview_location.rejected_overlap(
+                built, preview_store.rejected_folder()
+            )
+            if overlap:
+                return overlap
             resolved = built and preview_location.allowed_folder(built)
+
             if not resolved:
                 return "location-not-allowed"
             context = self._thumbnail_location_context()
@@ -380,7 +392,13 @@ class ThumbnailMovePlanMixin:
                 key = old_key or preview_location.find_key(
                     new_keys, root, identity, dev_ino
                 )
-                if key is None or taken.get(key, identity) != identity:
+                # The marker holds identity hashes: a key this source owns is
+                # kept as it is, even a longer one (#685 review).
+                owner = taken.get(key) if key is not None else None
+                if key is None or owner not in (
+                    None,
+                    preview_location.value_hash(identity),
+                ):
                     key = preview_location.source_key(root, identity, taken)
                 taken[key] = preview_location.value_hash(identity)
                 new_store = os.path.join(target_path, key)
@@ -416,6 +434,7 @@ class ThumbnailMovePlanMixin:
             needs_bytes=needs,
             confirm_required=bool(target_path) and not target_default,
             target_resolved=resolved if target_path else None,
+            old_trusted=old_trusted,
         )
         return plan, self._plan_payload(plan, location)
 

@@ -355,17 +355,18 @@ class TestValidation(unittest.TestCase):
         self.assertIsNone(self.problem(os.path.join(self.base, "empty")))
 
     def test_codes(self):
-        # Each folder's parent is listed: the rules after the root check.
+        # Each folder's parent is listed: the rules after the root check. A
+        # listed root unplugged after startup is no longer allowed (#685).
         gone = os.path.join(self.base, "no")
         os.mkdir(gone)
         roots = roots_for(self.base, self.source, self.node, gone, *self.parent())
-        os.rmdir(gone)  # a listed root unplugged after startup
+        os.rmdir(gone)
         cases = {
             "relative": "location-not-absolute",
             os.path.join(self.source, "thumbs"): "location-served",
             os.path.join(self.node, "thumbs"): "location-node-folder",
             self.base: "location-contains-source",
-            os.path.join(gone, "parent"): "location-parent-missing",
+            os.path.join(gone, "parent"): "location-not-allowed",
         }
         for path, code in cases.items():
             with self.subTest(path=path):

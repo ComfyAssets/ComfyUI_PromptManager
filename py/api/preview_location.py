@@ -71,7 +71,9 @@ PATH_MARGIN = 40
 VALIDATION_TIMEOUT = 5.0
 FILE_ATTRIBUTE_REPARSE_POINT = 0x400
 
+_HASH = re.compile(r"[0-9a-f]{64}")
 _RESERVED = thumbnail_roots.RESERVED
+
 _BAD_CHARS = thumbnail_roots.BAD_CHARS
 
 # Problem codes, their HTTP status and the text the UI shows (no path).
@@ -86,8 +88,8 @@ MESSAGES = {
     ),
     "location-network-path": (
         400,
-        "A network folder can't hold thumbnails. Map the share to a drive, list "
-        "a folder on it in PROMPT_MANAGER_THUMBNAIL_ROOTS and restart ComfyUI.",
+        "Thumbnails can't be kept on a network share. Use the default folder or "
+        "a folder on a local drive listed in PROMPT_MANAGER_THUMBNAIL_ROOTS.",
     ),
     "location-not-allowed": (
         400,
@@ -351,6 +353,44 @@ def _folded(path):
     return os.path.normcase(os.path.normpath(path))
 
 
+def _linked(path):
+    """A link, junction or reparse point (missing is not); an unreachable
+    path counts as linked: it is never followed."""
+    try:
+        return is_link_like(path)
+    except (OSError, ValueError):
+        return True
+
+
+def _anchored_default(default):
+    """Where the default folder must resolve: ``<data folder>/data/
+    thumbnails`` with the data folder resolved, or None when *default* does
+    not have those components (#685: an anchor independent of the default
+    itself)."""
+    absolute = os.path.abspath(default)
+    data = os.path.dirname(absolute)
+    if os.path.basename(absolute) != SOURCE_STORE_NAME:
+        return None
+    if os.path.basename(data) != "data":
+        return None
+    anchor = os.path.dirname(data)
+    return os.path.join(os.path.realpath(anchor), "data", SOURCE_STORE_NAME)
+
+
+def _allowed_default(absolute, default):
+    expected = _anchored_default(default)
+    if expected is None:
+        return None
+    # Never through a link: the default and the data/ folder holding it are
+    # real folders (or still missing, to be made).
+    if _linked(absolute) or _linked(os.path.dirname(absolute)):
+        return None
+    resolved = os.path.realpath(absolute)
+    if thumbnail_roots.on_network_share(absolute, resolved):
+        return None
+    return resolved if _folded(resolved) == _folded(expected) else None
+
+
 def _lexical_root(path, listed):
     """The listed root whose spelling is *path*'s parent, by text alone."""
     parent = _folded(os.path.dirname(path))
@@ -369,10 +409,15 @@ def allowed_folder(path, *, roots=None, default=library_location._UNSET):
     (form, network and device spellings, a listed parent): anything else is
     refused without touching the filesystem. Only then are root and folder
     resolved with ``os.path.realpath``: the result must stay directly inside
-    the resolved root (``commonpath``) under the same name, so a link swapped
-    in for the folder is refused, and so is anything that resolves to another
-    place (a network path included). A root on a mapped drive resolves to its
-    share on Windows; the folder then resolves inside that same share.
+    the resolved root (``commonpath``) under the same name, and so is
+    anything that resolves to another place. Nothing on a network share is
+    allowed, mapped drives included (``thumbnail_roots.on_network_share``).
+
+    The folder itself is never a link, junction or reparse point; the root
+    is checked again (still the real folder it was at startup); the default
+    must resolve to ``data/thumbnails`` in the resolved data folder.
+    Filesystem calls here are not bounded: use ``allowed_folder_within``
+    where a share that does not answer must not hold up the caller.
     """
     if not isinstance(path, str) or form_problem(path) is not None:
         return None
@@ -381,17 +426,18 @@ def allowed_folder(path, *, roots=None, default=library_location._UNSET):
         default = default_folder()
     absolute = os.path.abspath(path)
     if default and _folded(absolute) == _folded(os.path.abspath(default)):
-        resolved = os.path.realpath(absolute)
-        if _folded(resolved) != _folded(os.path.realpath(default)):
-            return None
-        return resolved
+        return _allowed_default(absolute, default)
     name = os.path.basename(absolute)
     if thumbnail_roots.name_problem(name) is not None:
         return None
     root = _lexical_root(absolute, listed)
     if root is None:
         return None
+    if not thumbnail_roots.root_still_usable(root) or _linked(absolute):
+        return None
     resolved = os.path.realpath(absolute)
+    if thumbnail_roots.on_network_share(absolute, resolved):
+        return None
     folded_root, folded = _folded(root.path), _folded(resolved)
     try:
         if os.path.commonpath([folded_root, folded]) != folded_root:
@@ -403,6 +449,16 @@ def allowed_folder(path, *, roots=None, default=library_location._UNSET):
     if os.path.basename(folded) != os.path.normcase(name):
         return None
     return resolved
+
+
+def allowed_folder_within(path, timeout=None, **kwargs):
+    """``allowed_folder`` on a worker thread; raises TimeoutError past
+    *timeout* (VALIDATION_TIMEOUT by default): a share that does not answer
+    never holds up the caller."""
+    return _timed(
+        lambda: allowed_folder(path, **kwargs),
+        VALIDATION_TIMEOUT if timeout is None else timeout,
+    )
 
 
 def folder_for_request(location, *, roots=None, default=library_location._UNSET):
@@ -466,15 +522,6 @@ def require_inside(path, folder):
     """Raise NotAllowed unless *path* resolves inside *folder*."""
     if not is_inside(path, folder):
         raise NotAllowed("outside the thumbnail folder")
-
-
-def require_store(path, within):
-    """Raise NotAllowed unless *within* may hold previews (an allowed
-    thumbnail folder, or a source's own ``thumbnails`` folder in source
-    mode) and *path* resolves inside it."""
-    if os.path.basename(os.path.normpath(str(within))) != SOURCE_STORE_NAME:
-        require_allowed(str(within))
-    require_inside(str(path), str(within))
 
 
 # ── source keys ──────────────────────────────────────────────────────
@@ -554,14 +601,20 @@ def entry_identity_hash(entry):
 
 
 def hashed_entry(entry):
-    """*entry* in hashed form: an old entry with a plain ``path``,
-    ``identity`` or ``dev_ino`` loses them for their hashes."""
-    if not any(name in entry for name in ("path", "identity", "dev_ino")):
-        return entry
-    kept = {k: v for k, v in entry.items() if k not in ("path", "identity", "dev_ino")}
-    for name in ("path", "identity", "dev_ino"):
-        kept[f"{name}_hash"] = _entry_hash(entry, name)
+    """*entry* as it is written: only the three hashes and the install
+    (#685). An old entry's plain ``path``, ``identity`` and ``dev_ino`` become
+    hashes; any other field (old or foreign) is dropped."""
+    install = entry.get("install")
+    kept = {
+        f"{name}_hash": _clean_hash(_entry_hash(entry, name))
+        for name in ("path", "identity", "dev_ino")
+    }
+    kept["install"] = install if isinstance(install, str) else None
     return kept
+
+
+def _clean_hash(value):
+    return value if isinstance(value, str) and _HASH.fullmatch(value) else None
 
 
 def find_key(keys, spelling, identity, dev_ino):
@@ -728,21 +781,35 @@ def _write_marker_locked(folder, mutate):
     if not marker.get("id"):
         raise ValueError("a marker needs an id")
     target = marker_path(folder)
-    temp = os.path.join(
-        folder, f".{MARKER_NAME}.{os.getpid()}-{threading.get_ident()}.tmp"
-    )
+    temp = os.path.join(folder, f".{MARKER_NAME}.{uuid.uuid4().hex}.tmp")
+    created = False
     try:
-        with open(temp, "w", encoding="utf-8") as handle:
+        # A new file of our own (never through a file or link already there),
+        # closed before the rename (Windows).
+        with _exclusive(temp, "w", encoding="utf-8") as handle:
+            created = True
             json.dump(marker, handle, indent=2, sort_keys=True)
             handle.flush()
             os.fsync(handle.fileno())
+        # Checked again just before the rename (#685).
+        require_allowed(folder)
+        if is_link_like(temp) or is_link_like(target):
+            raise NotAllowed("a link in the thumbnail folder")
         os.replace(temp, target)
     finally:
-        try:
-            os.unlink(temp)
-        except OSError:
-            pass  # gone with the rename; a leftover is swept with the temps
+        if created:
+            try:
+                os.unlink(temp)
+            except OSError:
+                pass  # gone with the rename; a leftover is swept with the temps
     return marker
+
+
+def _exclusive(path, mode, **kwargs):
+    """Open a file that does not exist yet (``O_CREAT | O_EXCL``): never one
+    already there, nor through a link."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+    return os.fdopen(os.open(path, flags, 0o644), mode, **kwargs)
 
 
 def new_id():
@@ -824,6 +891,9 @@ class Context:
     folder_paths: object = library_location._UNSET
     # The listed thumbnail roots (None: ``thumbnail_roots.roots()``).
     allowed_roots: tuple | None = None
+    # The folder in use when it is not allowed (#685): compared by text
+    # only, never resolved or looked at (``current_path`` is then None).
+    rejected_path: str | None = None
 
 
 def _timed(func, timeout):
@@ -876,14 +946,17 @@ def _probe_write(path):
     for a folder that may not hold thumbnails)."""
     if allowed_folder(path) is None:
         return False
-    probe = os.path.join(path, f".pm-probe-{uuid.uuid4().hex[:8]}.tmp")
+    probe = os.path.join(path, f".pm-probe-{uuid.uuid4().hex}.tmp")
     try:
-        with open(probe, "wb") as handle:
+        with _exclusive(probe, "wb") as handle:
             handle.write(b"")
     except OSError:
         return False
     try:
+        if is_link_like(probe):
+            return False  # not the file just made: left alone
         os.unlink(probe)
+
     except OSError:
         return False
     return True
@@ -900,14 +973,9 @@ def location_problem(path, *, purpose, context, timeout=VALIDATION_TIMEOUT):
     code = form_problem(path, flavor=flavor)
     if code is not None:
         return code
-    if flavor is os.path:
-        # Anything not allowed is refused here, before the filesystem is
-        # touched, with one code whatever is there (#685).
-        resolved = allowed_folder(
-            path, roots=context.allowed_roots, default=context.default_path
-        )
-        if resolved is None:
-            return "location-not-allowed"
+    code = rejected_overlap(path, context.rejected_path)
+    if code is not None:
+        return code
     path = flavor.abspath(path)
     default = bool(context.default_path) and flavor.normcase(path) == flavor.normcase(
         flavor.abspath(context.default_path)
@@ -916,10 +984,47 @@ def location_problem(path, *, purpose, context, timeout=VALIDATION_TIMEOUT):
         return "location-too-broad"
     try:
         return _timed(
-            lambda: _filesystem_problem(path, purpose, context, default), timeout
+            lambda: _checked_problem(path, purpose, context, default), timeout
         )
     except (TimeoutError, OSError):
         return "location-unavailable"
+
+
+def _checked_problem(path, purpose, context, default):
+    if context.flavor is os.path:
+        # Anything not allowed is refused first, with one code whatever is
+        # there (#685); allowed_folder reads nothing for a path whose text
+        # is not allowed.
+        resolved = allowed_folder(
+            path, roots=context.allowed_roots, default=context.default_path
+        )
+        if resolved is None:
+            return "location-not-allowed"
+    return _filesystem_problem(path, purpose, context, default)
+
+
+def _text_inside(path, folder):
+    """Whether *path* is *folder* or below it, by text alone."""
+    try:
+        base, target = _folded(folder), _folded(path)
+        return os.path.commonpath([base, target]) == base
+    except ValueError:  # another drive
+        return False
+
+
+def rejected_overlap(path, rejected):
+    """A target that overlaps the folder in use when that folder is not
+    allowed (*rejected*, #685): decided by text, never by looking at it."""
+    if not rejected or not isinstance(rejected, str):
+
+        return None
+    if _folded(os.path.abspath(path)) == _folded(rejected):
+        return "location-same"
+    if _text_inside(os.path.abspath(path), rejected):
+        return "location-inside-current"
+    if _text_inside(rejected, os.path.abspath(path)):
+        return "location-not-empty"
+    return None
 
 
 def _filesystem_problem(path, purpose, context, default):

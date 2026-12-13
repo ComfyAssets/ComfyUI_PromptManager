@@ -61,54 +61,77 @@ class ThumbnailMoveRecoveryMixin:
             _remove(path)  # the switch happened; only the journal was left
             return
         folder = target.get("path") if target.get("mode") == "folder" else None
-        if folder and preview_location.allowed_folder(folder) is None:
-            # Never written to or removed from (#685).
+        if folder and not self._cleanup_folder_allowed(folder):
+            # Never written to or removed from (#685); the journal stays.
             self.logger.warning(
                 "An interrupted thumbnail move named a folder that is not "
-                "allowed; it is left as it is"
+                "allowed: it is left as it is and the recovery is incomplete"
             )
-            _remove(path)
             return
+        complete = True
         for store in journal.get("stores") or []:
-            if not isinstance(store, str) or not os.path.isdir(store):
+            root = self._journal_store_root(store, folder)
+            if root is None:
+                complete = False  # not a store this move could have made
                 continue
-            if not _journal_store_allowed(store, folder):
+            if not os.path.isdir(store) or not files._confined(store, root):
                 continue
-            for current, dirs, names in os.walk(store):
-                dirs[:] = [
-                    d
-                    for d in dirs
-                    if not preview_location.is_link_like(Path(current) / d)
-                ]
-                for name in names:
-                    if files.MOVE_TEMP.search(name):
-                        files.remove_file(Path(current) / name)
+            self._remove_named(store, root, files.MOVE_TEMP.search)
         for created in reversed(journal.get("created_dirs") or []):
-            if not isinstance(created, str) or not os.path.isdir(created):
+            root = self._journal_store_root(created, folder)
+            if root is None:
+                complete = False
                 continue
-            if not _journal_store_allowed(created, folder):
+            if not os.path.isdir(created) or not files._confined(created, root):
                 continue
-            for current, dirs, names in os.walk(created):
-                dirs[:] = [
-                    d
-                    for d in dirs
-                    if not preview_location.is_link_like(Path(current) / d)
-                ]
-                for name in names:
-                    if files._preview_parts(name) or files.is_temp_name(name):
-                        files.remove_file(Path(current) / name)
-            files.remove_empty_folders(created, within=folder or created)
+            self._remove_named(
+                created,
+                root,
+                lambda name: files._preview_parts(name) or files.is_temp_name(name),
+            )
+            files.remove_empty_folders(created, within=root)
         if journal.get("created_folder") and folder and os.path.isdir(folder):
+            root = files.StoreRoot.folder(folder)
             names = set(os.listdir(folder))
-            if names <= {preview_location.MARKER_NAME}:
-                _remove(preview_location.marker_path(folder))
-                files.remove_empty_folders(folder, within=folder)
+            marker = preview_location.marker_path(folder)
+            if names <= {preview_location.MARKER_NAME} and files._confined(
+                marker, root
+            ):
+                _remove(marker)
+                files.remove_empty_folders(folder, within=root)
+        if not complete:
+            self.logger.warning(
+                "An interrupted thumbnail move named folders that are not its "
+                "own; they are left as they are and the recovery is incomplete"
+            )
+            return
         _remove(path)
         self.logger.info("An interrupted thumbnail move was undone; nothing changed")
 
+    def _journal_store_root(self, store, folder):
+        """The store root of a store a journal names, decided by text before
+        anything is looked at (#685): a key folder directly in the folder it
+        moved to, or the own ``thumbnails`` folder of a listed source."""
+        if not isinstance(store, str):
+            return None
+        return self._store_root(Path(store), folder)
+
+    @staticmethod
+    def _remove_named(top, root, wanted):
+        """Remove the files below *top* whose name *wanted* accepts, never
+        through a link and each checked against *root* first."""
+        for current, dirs, names in os.walk(top):
+            dirs[:] = [
+                d for d in dirs if not preview_location.is_link_like(Path(current) / d)
+            ]
+            for name in names:
+                path = Path(current) / name
+                if wanted(name) and files._confined(path, root):
+                    files.remove_file(path)
+
     def _cleanup_reachable(self, entry):
         folder = entry.get("folder")
-        if folder and preview_location.allowed_folder(folder) is None:
+        if folder and not self._cleanup_folder_allowed(folder):
             return True  # forgotten without being touched (_cleanup_entry)
         if folder:
             return os.path.isdir(folder)
@@ -192,7 +215,7 @@ class ThumbnailMoveRecoveryMixin:
         if setting.mode != preview_store.FOLDER_MODE or not setting.path:
             return "location-same"
         folder = setting.path
-        if preview_location.allowed_folder(folder) is None:
+        if not _may_touch(setting):
             return "location-not-allowed"
         if os.path.isdir(folder):
             if preview_location.read_marker(folder) is not None:
@@ -235,7 +258,7 @@ class ThumbnailMoveRecoveryMixin:
         setting = preview_store.setting()
         if setting.mode != preview_store.FOLDER_MODE or not setting.path:
             return "location-same"
-        if preview_location.allowed_folder(setting.path) is None:
+        if not _may_touch(setting):
             return "location-not-allowed"
         try:
             marker = preview_location.read_marker(setting.path)
@@ -273,11 +296,9 @@ class ThumbnailMoveRecoveryMixin:
         return None
 
 
-def _journal_store_allowed(store, folder):
-    """Whether a store a journal names may be cleaned: inside the allowed
-    thumbnail folder it moved to, or a source's own ``thumbnails`` folder."""
-    try:
-        preview_location.require_store(store, folder or store)
-    except preview_location.NotAllowed:
+def _may_touch(setting):
+    """Recreate folder and Use this folder: the same rule as the move (#685),
+    and never a folder in use that was found not allowed (nothing looked at)."""
+    if setting.problem == preview_store.NOT_ALLOWED:
         return False
-    return True
+    return preview_location.allowed_folder(setting.path) is not None

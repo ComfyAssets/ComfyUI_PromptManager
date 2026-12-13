@@ -47,7 +47,7 @@ class MoveCase(AdminAPITestCase):
         default = patch.object(
             preview_location,
             "default_folder",
-            lambda: str(Path(self.tmpdir) / "default-thumbs"),
+            lambda: str(Path(self.tmpdir) / "pmdata" / "data" / "thumbnails"),
         )
         default.start()
         self.addCleanup(default.stop)
@@ -424,12 +424,17 @@ class TestFiles(unittest.TestCase):
             with self.assertLogs("prompt_manager.thumbnails", "WARNING") as logs:
                 self.assertFalse(
                     files._unlink(
-                        "/x/thumbnails/.pm-move-1.tmp", within="/x/thumbnails"
+                        "/x/thumbnails/.pm-move-1.tmp",
+                        within=files.StoreRoot.of_source("/x"),
                     )
                 )
         self.assertIn(".pm-move-1.tmp", logs.output[0])
         with patch.object(files.os, "unlink", side_effect=FileNotFoundError()):
-            self.assertTrue(files._unlink("thumbnails/gone", within="thumbnails"))
+            self.assertTrue(
+                files._unlink(
+                    "/x/thumbnails/gone", within=files.StoreRoot.of_source("/x")
+                )
+            )
 
     def test_a_held_open_file_is_retried_then_left(self):
         waits = []
@@ -467,7 +472,7 @@ class TestReviewFindings(MoveCase):
             (store / "link").symlink_to(outside, target_is_directory=True)
         except OSError:
             self.skipTest("symlinks not permitted")
-        files.remove_empty_folders(store, within=store)
+        files.remove_empty_folders(store, within=files.StoreRoot.folder(store))
         self.assertTrue((outside / "empty").is_dir())
         self.assertTrue((outside / "Thumbs.db").exists())
 
@@ -500,7 +505,7 @@ class TestReviewFindings(MoveCase):
         store = Path(self.tmpdir) / "store-j"
         store.mkdir()
         _winapi.CreateJunction(str(outside), str(store / "junction"))
-        files.remove_empty_folders(store, within=store)
+        files.remove_empty_folders(store, within=files.StoreRoot.folder(store))
         self.assertTrue((outside / "empty").is_dir())
         self.assertTrue((outside / "Thumbs.db").exists())
 

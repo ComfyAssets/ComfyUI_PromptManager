@@ -26,3 +26,8 @@ def allow_thumbnail_parents(case, *parents):
     previous = thumbnail_roots._roots
     case.addCleanup(setattr, thumbnail_roots, "_roots", previous)
     return thumbnail_roots.set_roots(roots_for(*parents))
+
+
+def same_origin(client):
+    """The headers of a request from the server's own page (#685)."""
+    return {"Origin": str(client.make_url("/")).rstrip("/")}

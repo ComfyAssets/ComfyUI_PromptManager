@@ -26,8 +26,10 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 try:
     from tests.test_api_images import ThumbnailTestCase, make_png, parse_sse
+    from tests.thumbnail_roots_fixture import same_origin
 except ImportError:  # discovered with tests/ as the top-level directory
     from test_api_images import ThumbnailTestCase, make_png, parse_sse
+    from thumbnail_roots_fixture import same_origin
 
 from PIL import Image, PngImagePlugin  # noqa: E402
 
@@ -296,7 +298,9 @@ class TestPlanStatusAndJobs(FormatCase):
         make_png(self.output_dir / "o.png")
         legacy = make_png(self._thumb("o", ".png"))
         before = legacy.read_bytes()
-        resp = await self.client.post(JOB, json={"mode": "missing"})
+        resp = await self.client.post(
+            JOB, headers=same_origin(self.client), json={"mode": "missing"}
+        )
         self.assertEqual(resp.status, 202)
         job = await self._finished((await resp.json())["job"]["id"])
         self.assertEqual(job.state, "finished")
@@ -348,7 +352,9 @@ class TestReviewFixes(FormatCase):
             Image.new("RGB", (32, 32)).save(legacy, "PNG" if "PNG" in name else "JPEG")
         body = await (await self.client.get(STATUS)).json()
         self.assertEqual((body["outdated"], body["pending"]), (2, 0))
-        resp = await self.client.post(JOB, json={"mode": "convert"})
+        resp = await self.client.post(
+            JOB, headers=same_origin(self.client), json={"mode": "convert"}
+        )
         job = await self._finished((await resp.json())["job"]["id"])
         self.assertEqual(job.counters["generated"], 2, job.log)
         names = sorted(os.listdir(self.output_dir / "thumbnails"))

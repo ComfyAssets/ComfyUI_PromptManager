@@ -199,12 +199,54 @@ class FolderGone(Exception):
     """The destination cannot take writes any more (abort the move)."""
 
 
+@dataclass(frozen=True)
+class StoreRoot:
+    """Where the move may write, copy or remove previews (#685), named by
+    the caller, never guessed from a folder's name:
+
+    - ``folder``: the thumbnail folder, which must be an allowed folder;
+    - ``source``: one source's own ``<source>/thumbnails`` folder, for a
+      source the caller took from its listed sources.
+    """
+
+    kind: str
+    base: str
+    source: str | None = None
+
+    @classmethod
+    def folder(cls, folder):
+        return cls("folder", str(folder))
+
+    @classmethod
+    def of_source(cls, source):
+        return cls(
+            "source",
+            os.path.join(str(source), preview_location.SOURCE_STORE_NAME),
+            str(source),
+        )
+
+    def check(self, path):
+        """Raise NotAllowed unless this store root may hold previews now and
+        *path* resolves inside it."""
+        if self.kind == "folder":
+            preview_location.require_allowed(self.base)
+        elif self.kind == "source" and self.source:
+            expected = os.path.join(self.source, preview_location.SOURCE_STORE_NAME)
+            if os.path.normcase(expected) != os.path.normcase(self.base):
+                raise preview_location.NotAllowed("not a source's own store")
+            if preview_location.is_link_like(self.base):
+                raise preview_location.NotAllowed("a linked store")
+        else:
+            raise preview_location.NotAllowed("an unknown store")
+        preview_location.require_inside(str(path), self.base)
+
+
 def _confined(path, within):
-    """Whether *path* may be written or removed: *within* may hold previews
-    (an allowed thumbnail folder or a source's own ``thumbnails`` folder) and
-    *path* resolves inside it (#685, the second line of defense)."""
+    """Whether *path* may be written or removed: inside the store root
+    *within* (``StoreRoot``) that may hold previews now (#685, the second
+    line of defense)."""
     try:
-        preview_location.require_store(path, within)
+        within.check(path)
     except (preview_location.NotAllowed, OSError):
         logger.warning(f"Refusing a thumbnail path outside its folder: {path}")
         return False
@@ -273,10 +315,14 @@ def copy_one(source, destination, size, mtime_ns, created, *, within, long_paths
         destination.name + MOVE_TEMP_SUFFIX.format(token=secrets.token_hex(4))
     )
     try:
-        shutil.copyfile(source, temp)
-        if os.stat(temp).st_size != size:
+        _copy_exclusive(source, temp)
+        if os.stat(temp, follow_symlinks=False).st_size != size:
             raise CopyFailed("The copy did not match; made again on view")
-        os.utime(temp, ns=(wanted, wanted))
+        os.utime(temp, ns=(wanted, wanted), follow_symlinks=_UTIME_NOFOLLOW)
+        # Checked again just before the rename: the folder is still allowed,
+        # the destination still inside it and the temp still our file.
+        if not _confined(destination, within) or preview_location.is_link_like(temp):
+            raise CopyFailed("Outside the thumbnail folder; left as it is")
         os.replace(temp, destination)
     except CopyFailed:
         _unlink(temp, within=within)
@@ -292,6 +338,21 @@ def copy_one(source, destination, size, mtime_ns, created, *, within, long_paths
             raise FolderGone(str(error)) from error
         raise CopyFailed("Could not be copied; made again on view") from error
     return "moved"
+
+
+# os.utime cannot skip links everywhere (Windows): there the temp, made with
+# O_EXCL just before, is checked as a regular file instead.
+_UTIME_NOFOLLOW = os.utime in os.supports_follow_symlinks
+
+
+def _copy_exclusive(source, temp):
+    """Copy *source* to a new *temp*, created with ``O_CREAT | O_EXCL`` so a
+    file or link already there is never written through; the handle is
+    closed before anything renames or removes it (Windows)."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+    handle = os.open(temp, flags, 0o644)
+    with os.fdopen(handle, "wb") as out, open(source, "rb") as src:
+        shutil.copyfileobj(src, out)
 
 
 def _unlink(path, *, within):
@@ -339,9 +400,9 @@ def remove_file(path, *, sleep=time.sleep):
 def remove_empty_folders(top, *, within, keep_top=False):
     """``rmdir`` the empty folders below *top* (and *top*), bottom-up, never
     through a link. A folder holding only OS metadata files loses them first.
-    *top* must resolve inside *within* (an allowed thumbnail folder or a
-    source's ``thumbnails`` folder); otherwise nothing is touched. Returns the
-    folders that could not be removed."""
+    *top* must resolve inside the store root *within* (``StoreRoot``);
+    otherwise nothing is touched. Returns the folders that could not be
+    removed."""
     top = Path(top)
     left = []
     if not _confined(top, within):

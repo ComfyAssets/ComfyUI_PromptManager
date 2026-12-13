@@ -232,8 +232,8 @@ class TestTheRule(TempCase):
 
     @unittest.skipUnless(hasattr(os, "symlink"), "needs symlinks")
     def test_a_root_that_resolves_elsewhere_keeps_its_spelling(self):
-        # As a mapped drive resolves to its share on Windows: the folder is
-        # built from the spelling and must resolve inside the resolved root.
+        # A root listed through a linked parent folder: the folder is built
+        # from the spelling and must resolve inside the resolved root.
         real = os.path.join(self.base, "real")
         os.makedirs(os.path.join(real, "root"))
         alias = os.path.join(self.base, "alias")
@@ -294,30 +294,71 @@ class TestWritersRefuseOtherFolders(TempCase):
     def test_the_file_helpers_refuse_paths_outside_their_folder(self):
         folder = os.path.join(self.root, "thumbs")
         os.mkdir(folder)
+        inside = files.StoreRoot.folder(folder)
         victim = os.path.join(self.outside, "keep_thumb.webp")
         Path(victim).write_bytes(b"keep")
         source = os.path.join(self.base, "a_thumb.webp")
         Path(source).write_bytes(b"new")
         escape = os.path.join(folder, "..", "..", "outside", "keep_thumb.webp")
+        outside = files.StoreRoot.folder(self.outside)
         with self.assertRaises(files.CopyFailed):
-            files.copy_one(source, escape, 3, 0, [], within=folder)
+            files.copy_one(source, escape, 3, 0, [], within=inside)
         with self.assertRaises(files.CopyFailed):
-            files.copy_one(source, victim, 3, 0, [], within=self.outside)
+            files.copy_one(source, victim, 3, 0, [], within=outside)
         with self.assertRaises(files.CopyFailed):
             files._make_folders(
-                folder, ("..", "..", "outside", "made"), [], within=folder
+                folder, ("..", "..", "outside", "made"), [], within=inside
             )
-        self.assertFalse(files._unlink(victim, within=folder))
+        self.assertFalse(files._unlink(victim, within=inside))
         empty = os.path.join(self.outside, "empty")
         os.mkdir(empty)
         self.assertEqual(
-            files.remove_empty_folders(empty, within=folder), [Path(empty)]
+            files.remove_empty_folders(empty, within=inside), [Path(empty)]
         )
         self.assertEqual(
-            files.remove_empty_folders(empty, within=self.outside), [Path(empty)]
+            files.remove_empty_folders(empty, within=outside), [Path(empty)]
         )
         self.assertEqual(Path(victim).read_bytes(), b"keep")
         self.assertEqual(sorted(os.listdir(self.outside)), ["empty", "keep_thumb.webp"])
+
+    def test_a_store_is_named_by_its_caller_never_by_its_folder_name(self):
+        # A folder-mode store root named "thumbnails" outside the allowed
+        # folders gets no exception for its name (review blocker 3).
+        named = os.path.join(self.outside, "thumbnails")
+        os.mkdir(named)
+        target = os.path.join(named, "x_thumb.webp")
+        source = os.path.join(self.base, "a_thumb.webp")
+        Path(source).write_bytes(b"new")
+        with self.assertRaises(files.CopyFailed):
+            files.copy_one(
+                source, target, 3, 0, [], within=files.StoreRoot.folder(named)
+            )
+        self.assertFalse(os.path.exists(target))
+        # A source's own store is only <source>/thumbnails, never through a link.
+        bad = files.StoreRoot("source", named, os.path.join(self.base, "elsewhere"))
+        self.assertFalse(files._confined(target, bad))
+        if hasattr(os, "symlink"):
+            src = os.path.join(self.base, "src")
+            os.mkdir(src)
+            try:
+                os.symlink(self.outside, os.path.join(src, "thumbnails"))
+            except OSError:
+                return
+            linked = files.StoreRoot.of_source(src)
+            self.assertFalse(
+                files._confined(os.path.join(src, "thumbnails", "x"), linked)
+            )
+
+    def test_copy_temporaries_are_new_files_never_written_through_a_link(self):
+        folder = os.path.join(self.root, "thumbs")
+        os.mkdir(folder)
+        source = os.path.join(self.base, "a_thumb.webp")
+        Path(source).write_bytes(b"new")
+        temp = os.path.join(folder, ".a_thumb.webp.pm-move-00000000.tmp")
+        Path(temp).write_bytes(b"theirs")
+        with self.assertRaises(FileExistsError):
+            files._copy_exclusive(source, temp)
+        self.assertEqual(Path(temp).read_bytes(), b"theirs")
 
 
 class TestMarkerContents(TempCase):
@@ -458,6 +499,19 @@ class TestTheStartChecksAgain(ConfinedMoveCase):
         self.assertEqual(list(outside.iterdir()), [])
         self.assertIsNone(self.api._jobs.active("thumbnails"))
         self.assertEqual(preview_store.current().mode, "source")
+        # Round 2 item 8: without just this check the same start is taken
+        # (the writers' own check still keeps the link's target empty).
+        from py.api import thumbnail_move
+
+        with patch.object(thumbnail_move, "target_still_allowed", lambda *_a: True):
+            resp = await self.post(
+                START, {"mode": "move", "token": plan["token"], "confirmed": True}
+            )
+            self.assertEqual(resp.status, 202, await resp.text())
+            job = self.api._jobs.get((await resp.json())["job"]["id"])
+            await job.task
+        self.assertEqual(job.state, "failed")
+        self.assertEqual(list(outside.iterdir()), [])
 
 
 class TestSameOriginJson(ConfinedMoveCase):
@@ -492,6 +546,250 @@ class TestSameOriginJson(ConfinedMoveCase):
                 self.assertEqual((await resp.json())["code"], "unsupported-media-type")
         self.assertFalse(self.folder.exists())
         self.assertEqual(self.api._jobs.active("thumbnails"), None)
+
+
+class TestSameOriginWithoutANewPlan(MoveCase):
+    """Round 2 item 8: the origin refusals need no new-format plan to be
+    reached (the same requests are answered otherwise on 3.8.0), and they
+    come from the check itself: without it the answers change."""
+
+    CASES = (
+        (PLAN, {"mode": "move", "location": {"mode": "source"}}),
+        (START, {"mode": "prune"}),
+        (START, {"mode": "missing"}),
+        (RECREATE, {}),
+        (ADOPT, {}),
+    )
+
+    async def test_requests_without_the_pages_origin_are_refused(self):
+        for url, body in self.CASES:
+            with self.subTest(url=url, body=body):
+                resp = await self.client.post(url, json=body)
+                self.assertEqual(resp.status, 403, await resp.text())
+        self.assertIsNone(self.api._jobs.active("thumbnails"))
+
+    async def test_without_the_check_the_same_requests_get_through(self):
+        from py.api import thumbnail_jobs, thumbnail_move_plan, thumbnail_move_recovery
+
+        with ExitStack() as stack:
+            for module in (
+                thumbnail_jobs,
+                thumbnail_move_plan,
+                thumbnail_move_recovery,
+            ):
+                stack.enter_context(
+                    patch.object(module, "request_refusal", lambda _request: None)
+                )
+            for url, body in self.CASES:
+                with self.subTest(url=url, body=body):
+                    resp = await self.client.post(url, json=body)
+                    self.assertNotEqual(resp.status, 403, await resp.text())
+                    if resp.status == 202:
+                        job = (await resp.json())["job"]["id"]
+                        await self.api._jobs.get(job).task
+
+
+class TestDefaultFolderIsAnchored(TempCase):
+    """Round 2 item 2: the default must resolve to data/thumbnails in the
+    resolved data folder, and is never a link."""
+
+    def test_a_missing_default_is_allowed_and_can_be_made(self):
+        self.assertFalse(os.path.exists(self.default))
+        self.assertEqual(pl.allowed_folder(self.default), self.default)
+
+    def test_a_default_without_the_expected_components_is_refused(self):
+        for default in (
+            os.path.join(self.base, "thumbs"),
+            os.path.join(self.base, "other", "thumbnails"),
+        ):
+            with self.subTest(default=default):
+                self.assertIsNone(pl.allowed_folder(default, default=default))
+
+    @unittest.skipUnless(hasattr(os, "symlink"), "needs symlinks")
+    def test_a_linked_default_or_data_folder_is_refused(self):
+        os.makedirs(os.path.dirname(self.default))
+        try:
+            os.symlink(self.outside, self.default, target_is_directory=True)
+        except OSError:
+            self.skipTest("symlinks not permitted")
+        self.assertIsNone(pl.allowed_folder(self.default))
+        os.unlink(self.default)
+        os.rmdir(os.path.dirname(self.default))
+        os.symlink(
+            self.outside, os.path.dirname(self.default), target_is_directory=True
+        )
+        self.assertIsNone(pl.allowed_folder(self.default))
+
+    @unittest.skipUnless(hasattr(os, "symlink"), "needs symlinks")
+    def test_a_root_is_checked_again_when_it_is_used(self):
+        child = os.path.join(self.root, "thumbs")
+        self.assertEqual(pl.allowed_folder(child), child)
+        os.rmdir(self.root)
+        try:
+            os.symlink(self.outside, self.root, target_is_directory=True)
+        except OSError:
+            self.skipTest("symlinks not permitted")
+        self.assertIsNone(pl.allowed_folder(child))
+        os.unlink(self.root)
+        self.assertIsNone(pl.allowed_folder(child))  # unplugged
+
+
+class TestRecreateAndAdoptUseTheSameRule(ConfinedMoveCase):
+    @unittest.skipUnless(hasattr(os, "symlink"), "needs symlinks")
+    async def test_a_default_turned_into_a_link_is_never_recreated_or_adopted(self):
+        await self.move({"mode": "folder", "root": "default"})
+        default = Path(pl.default_folder())
+        marker = (default / pl.MARKER_NAME).read_bytes()
+        outside = Path(self.tmpdir) / "outside-default"
+        outside.mkdir()
+        (outside / pl.MARKER_NAME).write_bytes(marker)
+        for child in sorted(default.rglob("*"), reverse=True):
+            child.rmdir() if child.is_dir() else child.unlink()
+        default.rmdir()
+        try:
+            default.symlink_to(outside, target_is_directory=True)
+        except OSError:
+            self.skipTest("symlinks not permitted")
+        for url in (RECREATE, ADOPT):
+            with self.subTest(url=url):
+                resp = await self.post(url)
+                self.assertEqual((await resp.json())["code"], "location-not-allowed")
+        self.assertEqual(sorted(p.name for p in outside.iterdir()), [pl.MARKER_NAME])
+
+
+class TestKeysAreKept(ConfinedMoveCase):
+    """Round 2 item 4: a key the source owns is reused, a longer one too."""
+
+    async def test_an_extended_key_is_reused_after_the_shorter_one_is_free(self):
+        import hashlib
+
+        identity = os.path.normcase(os.path.realpath(self.output_dir))
+        digest = hashlib.sha256(identity.encode("utf-8")).hexdigest()
+        extended = f"output-{digest[:12]}"
+        dev_ino = pl.file_identity(str(self.output_dir))
+        entries = {
+            "hashed": pl.marker_entry(str(self.output_dir), identity, dev_ino, "i"),
+            "legacy": {
+                "path": str(self.output_dir),
+                "identity": identity,
+                "dev_ino": dev_ino,
+                "install": "i",
+            },
+        }
+        for name, entry in entries.items():
+            with self.subTest(entry=name):
+                folder = Path(self.tmpdir) / f"keys-{name}"
+                folder.mkdir()
+                (folder / pl.MARKER_NAME).write_text(
+                    json.dumps(
+                        {"version": 1, "id": f"m-{name}", "keys": {extended: entry}}
+                    ),
+                    encoding="utf-8",
+                )
+                status, plan = await self.plan(self.at(folder))
+                self.assertEqual(status, 200, plan)
+                self.assertEqual([s["key"] for s in plan["sources"]], [extended])
+                _plan, job = await self.move(self.at(folder))
+                self.assertEqual(job.state, "finished", job.log)
+                preview_store.refresh()
+                self.assertEqual(
+                    preview_store.store_dir(self.output_dir).name, extended
+                )
+                self.assertTrue((folder / extended / "a_thumb.webp").is_file())
+                await self.move({"mode": "source"})
+
+
+class TestMarkerFieldsAreAllowlisted(TempCase):
+    """Round 2 item 9: only the hashes and the install are ever written."""
+
+    def test_unknown_fields_of_an_old_or_foreign_entry_do_not_survive(self):
+        folder = os.path.join(self.root, "thumbs")
+        os.mkdir(folder)
+        entry = {
+            "path": "/data/out",
+            "identity": "/data/out",
+            "dev_ino": [1, 2],
+            "install": "install-a",
+            "note": "/home/someone/secret",
+            "path_hash": "not-a-hash",
+            "extra": {"nested": "/x"},
+        }
+        Path(folder, pl.MARKER_NAME).write_text(
+            json.dumps({"version": 1, "id": "m", "keys": {"out-0123abcd": entry}}),
+            encoding="utf-8",
+        )
+        pl.write_marker(folder, lambda marker: None)
+        text = Path(folder, pl.MARKER_NAME).read_text(encoding="utf-8")
+        written = json.loads(text)["keys"]["out-0123abcd"]
+        self.assertEqual(
+            set(written), {"path_hash", "identity_hash", "dev_ino_hash", "install"}
+        )
+        self.assertNotIn("secret", text)
+        self.assertNotIn("not-a-hash", text)
+
+
+class TestNetworkShareRoots(TempCase):
+    """Maintainer ruling 2026-12-12: thumbnails never live on a network
+    share, mapped drives included. ``thumbnail_roots.on_network_share`` is
+    the one decision point."""
+
+    SHARE = "\\\\server\\share\\root"
+
+    def test_the_decision_point(self):
+        on = thumbnail_roots.on_network_share
+        self.assertTrue(on("Z:\\root", self.SHARE))  # a mapped drive, resolved
+        self.assertTrue(on(self.SHARE, self.SHARE))
+        self.assertTrue(on("//server/share/x", "//server/share/x"))
+        self.assertFalse(on(self.root, self.root))
+        with patch.object(thumbnail_roots, "is_remote_drive", lambda _p: True):
+            self.assertTrue(on("Z:\\root", "Z:\\root"))  # drive type remote
+
+    def test_a_root_that_resolves_to_a_share_is_refused_and_logged(self):
+        real = os.path.realpath
+        root = self.root
+        environ = {thumbnail_roots.ROOTS_ENV: root}
+
+        def to_share(path, *args, **kwargs):
+            if os.path.normcase(str(path)) == os.path.normcase(root):
+                return self.SHARE
+            return real(path, *args, **kwargs)
+
+        with patch("os.path.realpath", to_share):
+            with self.assertLogs("prompt_manager.thumbnails", "WARNING") as logs:
+                self.assertEqual(thumbnail_roots.load_roots(environ), ())
+        self.assertIn(root, logs.output[0])
+        self.assertIn("network share", logs.output[0])
+
+    def test_a_root_on_a_remote_drive_is_refused(self):
+        environ = {thumbnail_roots.ROOTS_ENV: self.root}
+        with patch.object(thumbnail_roots, "is_remote_drive", lambda _p: True):
+            with self.assertLogs("prompt_manager.thumbnails", "WARNING"):
+                self.assertEqual(thumbnail_roots.load_roots(environ), ())
+
+    def test_a_folder_that_resolves_to_a_share_is_not_allowed(self):
+        child = os.path.join(self.root, "thumbs")
+        real = os.path.realpath
+
+        def to_share(path, *args, **kwargs):
+            if os.path.normcase(str(path)) == os.path.normcase(child):
+                return self.SHARE + "\\thumbs"
+            return real(path, *args, **kwargs)
+
+        with patch("os.path.realpath", to_share):
+            self.assertIsNone(pl.allowed_folder(child))
+        with patch.object(
+            thumbnail_roots, "is_remote_drive", lambda p: p in (child, self.default)
+        ):
+            self.assertIsNone(pl.allowed_folder(child))
+            self.assertIsNone(pl.allowed_folder(self.default))
+        self.assertEqual(pl.allowed_folder(child), child)
+
+    def test_a_root_that_moved_to_a_share_is_refused_at_use(self):
+        child = os.path.join(self.root, "thumbs")
+        with patch.object(
+            thumbnail_roots, "is_remote_drive", lambda p: p == self.roots[0].spelling
+        ):
+            self.assertIsNone(pl.allowed_folder(child))
 
 
 class TestFolderNotAllowedAtStartup(ConfinedMoveCase):
@@ -564,6 +862,9 @@ class TestFolderNotAllowedAtStartup(ConfinedMoveCase):
                 self.assertTrue(
                     any(str(self.legacy) in line for line in job.log), job.log
                 )
+                # Round 2 item 6: the report never claims a removal there.
+                self.assertIn("the old folder was left in place", job.status_line)
+                self.assertNotIn("old copies removed", job.status_line)
                 self.assertEqual(self.files_of(self.legacy), self.snapshot)
                 cleanup = self.config()["thumbnails"]["location"]["cleanup"]
                 self.assertEqual(cleanup, [])

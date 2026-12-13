@@ -70,6 +70,8 @@ _generation = 0
 _state_lock = threading.Lock()
 _parsed = preview_location.ParsedLocation()
 _available = True
+# Whether the folder in force passed the allowed-folder rule (#685).
+_verified = False
 _problem = None
 # The newest check whose answer was published.
 _published_order = 0
@@ -121,17 +123,27 @@ def _within(path, folder):
 # ── the setting and availability ─────────────────────────────────────
 
 
-def configure(value, *, context=None, check=True):
+def configure(value, *, context=None, check=True, verify=True):
     """Use the ``thumbnails.location`` *value* (config.json) from now on.
 
-    A folder location is validated against *context* (``startup`` rules: a
-    problem other than an unreachable folder makes it ``invalid``), then
-    checked once; the probe keeps checking it. Swapped under ``write_lock``
-    with a generation bump, so no write that started before lands.
+    A folder location must be an allowed folder (#685): a network spelling
+    is refused from its text; with *verify* the rule is applied at once on a
+    bounded worker, else (the package's import: text only) the probe applies
+    it before the folder is ever looked at. It is then validated against
+    *context* (``startup`` rules: a problem other than an unreachable folder
+    makes it ``invalid``) and checked once; the probe keeps checking it.
+    Swapped under ``write_lock`` with a generation bump, so no write that
+    started before lands.
     """
-    global _parsed, _available, _problem, _generation
+    global _parsed, _available, _problem, _generation, _verified
     parsed = not_allowed_checked(preview_location.parse_location(value))
+    verified = False
+    if parsed.mode == FOLDER_MODE and parsed.problem is None and verify:
+        parsed, verified = _verify(parsed)
     problem = parsed.problem
+    if not verified and problem is None and parsed.mode == FOLDER_MODE:
+        problem = "unreachable" if verify else None
+        context = None  # nothing is looked at before the rule passed
     if parsed.mode == FOLDER_MODE and problem is None and context is not None:
         code = preview_location.location_problem(
             parsed.path, purpose="startup", context=context
@@ -153,11 +165,12 @@ def configure(value, *, context=None, check=True):
             _parsed = parsed
             _available = parsed.mode == SOURCE_MODE
             _problem = problem if parsed.mode == FOLDER_MODE else None
+            _verified = verified
             _keys.clear()
             _key_cache.clear()
         _generation += 1
     if parsed.mode == FOLDER_MODE:
-        if check and parsed.problem is None:
+        if check and parsed.problem is None and verified:
             refresh()
         _probe.start()
     else:
@@ -166,19 +179,47 @@ def configure(value, *, context=None, check=True):
 
 
 def not_allowed_checked(parsed):
-    """*parsed* with problem ``not-allowed`` when its folder may not hold
-    thumbnails (#685): config.json was written by a move any caller could
-    steer, so it is not trusted. A network path is refused from its text;
-    anything else outside the allowed folders without filesystem access. The
-    folder is then treated as unavailable: nothing is read, written or
-    removed there, and originals are shown."""
+    """*parsed* with problem ``not-allowed`` when its path is a network
+    path, from its text alone (#685): config.json was written by a move any
+    caller could steer, so it is not trusted. The full rule runs in
+    ``_verify``."""
     if parsed.mode != FOLDER_MODE or not isinstance(parsed.path, str):
         return parsed
-    if preview_location.thumbnail_roots.is_network_path(parsed.path) or (
-        parsed.problem is None and preview_location.allowed_folder(parsed.path) is None
-    ):
+    if preview_location.thumbnail_roots.is_network_path(parsed.path):
         return replace(parsed, problem=NOT_ALLOWED)
     return parsed
+
+
+def _verify(parsed):
+    """``(parsed, verified)``: the folder in *parsed* checked against the
+    allowed folders on a bounded worker. Not allowed: problem
+    ``not-allowed``, so nothing is ever read, written or removed there and
+    originals are shown. No answer in time: not verified (the probe tries
+    again)."""
+    try:
+        resolved = preview_location.allowed_folder_within(parsed.path, IO_BUDGET)
+    except (TimeoutError, OSError):
+        return parsed, False
+    if resolved is None:
+        return replace(parsed, problem=NOT_ALLOWED), False
+    return parsed, True
+
+
+def trusted_folder():
+    """The folder in use when it passed the allowed-folder rule, else None
+    (nothing may compare against it on disk)."""
+    parsed = _parsed
+    if parsed.mode != FOLDER_MODE or parsed.problem is not None or not _verified:
+        return None
+    return parsed.path
+
+
+def rejected_folder():
+    """The folder in use when it is not (or not yet) trusted, as text."""
+    parsed = _parsed
+    if parsed.mode != FOLDER_MODE or not isinstance(parsed.path, str):
+        return None
+    return None if trusted_folder() else parsed.path
 
 
 def refresh():
@@ -186,6 +227,8 @@ def refresh():
     parsed = _parsed
     if parsed.mode != FOLDER_MODE or parsed.problem is not None:
         return parsed.mode == SOURCE_MODE
+    if not _verified and not _verify_in_force(parsed):
+        return False
     try:
         (available, problem, marker), order = _probe.ordered_check(
             parsed.path, parsed.id
@@ -195,6 +238,26 @@ def refresh():
         order = _probe.latest_order()
     _set_state(parsed, available, problem, marker, order)
     return available
+
+
+def _verify_in_force(parsed):
+    """Apply the allowed-folder rule to the setting in force (the probe, or
+    a check after the package's text-only import); True when it passed."""
+    global _parsed, _available, _problem, _verified
+    checked, verified = _verify(parsed)
+    with _state_lock:
+        if _parsed is not parsed:
+            return False  # the setting changed meanwhile
+        if checked.problem is not None:
+            _parsed, _available, _problem = checked, False, checked.problem
+            logger.warning(
+                "The thumbnail folder is not an allowed folder: originals are "
+                "shown and nothing is written there"
+            )
+        elif not verified:
+            _available, _problem = False, "unreachable"
+        _verified = verified
+    return verified
 
 
 def _set_keys(parsed, marker):

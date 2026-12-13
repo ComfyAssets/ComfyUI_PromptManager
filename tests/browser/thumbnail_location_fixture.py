@@ -39,7 +39,7 @@ def register_thumbnail_location_commands(
     from py.config_store import get_config_store
 
     folder = root / FOLDER_NAME
-    default = root / "default-thumbs"
+    default = root / "data" / "thumbnails"  # anchored: <data folder>/data/thumbnails
     custom = root / "custom-thumbs"  # a folder name a page types in
     journal = root / "data" / "thumbnail-move.json"
     # The move's journal and default folder live in this server's root, never

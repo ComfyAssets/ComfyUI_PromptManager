@@ -23,8 +23,10 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 try:
     from tests.test_api_images import ThumbnailTestCase, make_png, parse_sse
+    from tests.thumbnail_roots_fixture import same_origin
 except ImportError:  # discovered with tests/ as the top-level directory
     from test_api_images import ThumbnailTestCase, make_png, parse_sse
+    from thumbnail_roots_fixture import same_origin
 
 from PIL import Image  # noqa: E402
 
@@ -56,7 +58,9 @@ class ThumbnailJobCase(ThumbnailTestCase):
     """Helpers: start, gate and wait for thumbnail jobs."""
 
     async def _start(self, **body):
-        resp = await self.client.post(JOB_URL, json=body)
+        resp = await self.client.post(
+            JOB_URL, headers=same_origin(self.client), json=body
+        )
         return resp.status, await resp.json()
 
     async def _finished(self, job_id):
@@ -210,7 +214,9 @@ class TestThumbnailPlan(ThumbnailJobCase):
                 )
         for body in ({"mode": "rebuild-all"}, {"mode": None}, []):
             with self.subTest(body=body):
-                resp = await self.client.post(JOB_URL, json=body)
+                resp = await self.client.post(
+                    JOB_URL, headers=same_origin(self.client), json=body
+                )
                 self.assertEqual(resp.status, 400)
                 self.assertEqual((await resp.json())["code"], "invalid-request")
         resp = await self.client.get(PLAN_URL, params={"size": "9999", "quality": "x"})

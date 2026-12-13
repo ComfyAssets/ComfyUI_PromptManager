@@ -123,6 +123,7 @@ class TestRefreshOrder(unittest.TestCase):
 
         with (
             patch.object(preview_store, "_parsed", parsed),
+            patch.object(preview_store, "_verified", True),  # passed the rule
             patch.object(preview_location, "folder_state", state),
             patch.object(preview_store, "_set_state", set_state),
         ):

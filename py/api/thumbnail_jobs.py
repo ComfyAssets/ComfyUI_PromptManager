@@ -172,7 +172,12 @@ class ThumbnailJobsMixin:
         )
 
     async def start_thumbnail_job(self, request):
-        """Start the thumbnail job (202), or 409 naming the job in the way."""
+        """Start the thumbnail job (202), or 409 naming the job in the way.
+        Every mode needs a same-origin JSON request, checked before the body
+        is read (#685)."""
+        refused = request_refusal(request)
+        if refused is not None:
+            return refused
         body = {}
         if request.can_read_body:
             try:
@@ -185,10 +190,8 @@ class ThumbnailJobsMixin:
             except (ValueError, UnicodeDecodeError):
                 return _invalid(_OPTIONS_ERROR)
         if isinstance(body, dict) and body.get("mode") in ("move", "prune"):
-            refused = request_refusal(request)
-            if refused is not None:
-                return refused
             return await self._start_location_job(body)
+
         options, error = thumbnail_options(body)
         if error:
             return _invalid(error)
@@ -210,7 +213,7 @@ class ThumbnailJobsMixin:
                 return refused
         try:
             if body["mode"] == "move":
-                started = self.start_thumbnail_move(body)
+                started = await self.start_thumbnail_move_checked(body)
             else:
                 started = self.start_thumbnail_prune()
         except JobBusy as busy:
