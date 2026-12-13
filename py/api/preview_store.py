@@ -291,10 +291,15 @@ def _verify_in_force(parsed):
 
 
 def _set_keys(parsed, marker):
-    """Take the keys of a marker just written (availability unchanged)."""
+    """Take the keys of a marker just written (availability unchanged). It
+    claims a check order of its own, so a check that read the marker before
+    this write never publishes its older keys over it."""
+    global _published_order
+    order = _probe.claim_order()
     with _state_lock:
         if _parsed is not parsed:
             return
+        _published_order = max(_published_order, order)
         keys = dict((marker or {}).get("keys") or {})
         if keys != _keys:
             _keys.clear()
@@ -387,6 +392,13 @@ class _Probe:
     def check(self, path, expected_id):
         """``folder_state`` within IO_BUDGET; see :meth:`ordered_check`."""
         return self.ordered_check(path, expected_id)[0]
+
+    def claim_order(self):
+        """A new order number for an answer published without a check (a
+        marker just written): every check started before it is older."""
+        with self._lock:
+            self._order += 1
+            return self._order
 
     def latest_order(self):
         """The order number of the check started last."""
