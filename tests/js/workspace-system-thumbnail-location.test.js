@@ -111,6 +111,8 @@ test('the review of a move back names the folder and the removed sources', async
     const left = Object.fromEntries(reviewRows({ ...PLAN, from: { mode: 'folder', path: 'D:\\Old', left_in_place: true },
         to: { mode: 'source', path: null }, unlisted: [], totals: { sources: 1, files: 0, bytes: 0, orphans: 3 } }));
     assert.match(left['Removed after the move'][0], /^Nothing\. The old folder is not an allowed folder, so it is left in place/);
+    // It may be the folder moved to under another spelling (#685 round 4): never advise removing it.
+    assert.doesNotMatch(left['Removed after the move'][0], /remove it/i);
     assert.deepEqual(left['Removed after the move'][1], []);
     const fresh = Object.fromEntries(reviewRows({ ...PLAN, to: { mode: 'folder', path: '/d', default: true, will_create: true } }));
     assert.equal(fresh.To, '/d (new, next to your library)');

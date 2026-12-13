@@ -6,6 +6,8 @@
 - Recovery never walks through a link a journal names.
 - The move copies only regular files, and checks the old store root again
   when it starts.
+- A rejected folder setting and an allowed folder holding its marker are
+  the same store: never "left in place".
 """
 
 import json
@@ -26,10 +28,12 @@ try:
     from tests.test_api_images import make_png
     from tests.test_thumbnail_move import START, MoveCase
     from tests.test_thumbnail_rejected_folder import PathSpy
+    from tests.thumbnail_roots_fixture import allow_thumbnail_parents
 except ImportError:  # discovered with tests/ as the top-level directory
     from test_api_images import make_png
     from test_thumbnail_move import START, MoveCase
     from test_thumbnail_rejected_folder import PathSpy
+    from thumbnail_roots_fixture import allow_thumbnail_parents
 
 needs_symlinks = unittest.skipUnless(hasattr(os, "symlink"), "needs symlinks")
 
@@ -371,6 +375,35 @@ class TestTheCopyInputIsARealFile(MoveCase):
         link_dir(self, key, moved)
         status, body = await self.start(plan)
         self.assertEqual((status, body["code"]), (409, "location-changed"))
+
+
+class TestTheSameStoreUnderAnotherSpelling(MoveCase):
+    """Item 5: the folder in use is rejected under one spelling, and the
+    allowed folder chosen holds its marker under another: the same store."""
+
+    @needs_symlinks
+    async def test_it_is_refused_as_the_same_store_without_resolving_the_old(self):
+        actual = Path(self.tmpdir) / "actual" / "cache"
+        (actual / "thumbs").mkdir(parents=True)
+        alias = Path(self.tmpdir) / "alias"
+        link_dir(self, alias, Path(self.tmpdir) / "actual")
+        self.roots = allow_thumbnail_parents(self, self.tmpdir, self.output_dir, actual)
+        marker_id = pl.init_folder(str(actual / "thumbs"), created_by_pm=True)
+        rejected = alias / "cache" / "thumbs"
+        value = {"mode": "folder", "path": str(rejected), "id": marker_id}
+        patcher = patch.object(PromptManagerConfig, "THUMBNAIL_LOCATION", value)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        with patch.object(preview_store._probe, "start"):
+            self.api.use_preview_location()
+            location = self.api.start_preview_location()
+        self.assertEqual(location.problem, "not-allowed")
+        marker = (actual / "thumbs" / pl.MARKER_NAME).read_bytes()
+        with PathSpy(alias) as spy:
+            status, body = await self.plan(self.at(actual / "thumbs"))
+        self.assertEqual((status, body["code"]), (400, "location-same"))
+        self.assertEqual(spy.calls, [])
+        self.assertEqual((actual / "thumbs" / pl.MARKER_NAME).read_bytes(), marker)
 
 
 if __name__ == "__main__":

@@ -42,8 +42,7 @@ export const ROOTS_ENV = 'PROMPT_MANAGER_THUMBNAIL_ROOTS';
 export const ROOTS_HINT = `To keep thumbnails in another folder, list the folder that holds it in ${ROOTS_ENV} and `
     + 'restart ComfyUI.';
 const NOT_ALLOWED = 'Originals are shown and nothing is written there.';
-export const LEFT_IN_PLACE = 'Nothing. The old folder is not an allowed folder, so it is left in place as it is; '
-    + 'remove it yourself when you no longer need it.';
+export const LEFT_IN_PLACE = 'Nothing. The old folder is not an allowed folder, so it is left in place as it is.';
 export const SECURITY = 'A security update limits where thumbnails may be kept.';
 const isNetworkPath = path => /^[\\/]{2}/.test(path || '');
 

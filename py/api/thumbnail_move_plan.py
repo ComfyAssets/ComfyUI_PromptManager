@@ -171,6 +171,18 @@ def _existing_real(path, base=None):
     return current
 
 
+def _same_store_as_rejected(old, target_marker):
+    """Whether the allowed target holds the marker of the folder setting in
+    force that was rejected (#685 round 4): the same store under another
+    spelling. Decided by the marker id already known from the setting; the
+    rejected path is never resolved or looked at."""
+    if old.mode != preview_store.FOLDER_MODE or not old.id or not target_marker:
+        return False
+    if preview_store.trusted_folder() is not None:
+        return False
+    return target_marker.get("id") == old.id
+
+
 def store_linked(base, store):
     """Whether the store *store* below *base* (the thumbnail folder, or a
     source for its own store) is a link or has one on the way, looked at
@@ -389,6 +401,8 @@ class ThumbnailMovePlanMixin:
             )
         except preview_location.NotAllowed:
             return "location-not-allowed"  # a linked marker (#685)
+        if _same_store_as_rejected(old, target_marker):
+            return "location-same"
         roots = [str(root) for root in self._get_all_output_dirs()]
         labels = self._source_labels(roots)
         old_keys = {}
