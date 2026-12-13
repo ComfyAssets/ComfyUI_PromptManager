@@ -4,7 +4,7 @@ What changed in each release of ComfyUI Prompt Manager, newest first. Full notes
 
 Thank you to everyone whose pull requests are part of these releases. They are named beside their changes and listed under [Contributors](#contributors).
 
-## Unreleased
+## v3.8.1 (Thumbnail folder security)
 
 ### Security
 
