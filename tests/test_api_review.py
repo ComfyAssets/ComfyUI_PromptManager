@@ -74,13 +74,13 @@ class ReviewRoutesTestCase(ReviewTestCase):
         write_png(path, prompt=ambiguous_graph(*positives), color=color)
         return path
 
-    def _record(self, path):
+    def _record(self, path, *, at=None):
         self._roots()
-        outcome = self._record_raw(path)
+        outcome = self._record_raw(path, at=at)
         self.assertIn(outcome, ("recorded", "limited"), outcome)
         return outcome
 
-    def _record_raw(self, path):
+    def _record_raw(self, path, *, at=None):
         """Record ``path`` as the producers' recorder does, without their rule.
 
         These tests are about decisions on an item; whether the scan or the
@@ -91,7 +91,10 @@ class ReviewRoutesTestCase(ReviewTestCase):
         from py.api.admin import _scan_roots
 
         roots = _scan_roots(self.api._get_all_output_dirs())
-        return self.api._record_review_sync(Path(str(path)), roots)
+        if at is None:
+            return self.api._record_review_sync(Path(str(path)), roots)
+        with patch("database.review.utc_now_iso", return_value=at):
+            return self.api._record_review_sync(Path(str(path)), roots)
 
     async def _json(self, method, url, **kwargs):
         resp = await self.client.request(method, url, **kwargs)
@@ -175,7 +178,10 @@ class TestQueueReads(ReviewRoutesTestCase):
     async def test_total_is_exact_pending_count(self):
         self._require_routes()
         for index in range(3):
-            self._record(self._ambiguous(f"f{index}.png", color=(index, 0, 0)))
+            self._record(
+                self._ambiguous(f"f{index}.png", color=(index, 0, 0)),
+                at=f"2026-10-22T00:00:0{index}.000000+00:00",
+            )
         page = await self._list("?limit=1")
         self.assertEqual(page["total"], 3)
         self.assertEqual(len(page["items"]), 1)
@@ -253,9 +259,26 @@ class TestQueueReads(ReviewRoutesTestCase):
         self.assertEqual(status, 400)
 
     async def test_cursor_survives_queue_changes_and_is_invalidated_by_restore(self):
+        await self._assert_cursor_survives_queue_changes()
+
+    async def test_cursor_survives_queue_changes_within_one_clock_tick(self):
+        # #687: Windows' coarse clock can return one timestamp across inserts;
+        # descending ids make any reliance on wall-clock order fail on Linux.
+        frozen = "2026-10-22T00:00:00.000000+00:00"
+        ids = iter(f"{c * 8}-{c * 4}-4{c * 3}-8{c * 3}-{c * 12}" for c in "fedcba")
+        with (
+            patch("database.review.utc_now_iso", return_value=frozen),
+            patch("database.review._new_id", side_effect=lambda: next(ids)),
+        ):
+            await self._assert_cursor_survives_queue_changes()
+
+    async def _assert_cursor_survives_queue_changes(self):
         self._require_routes()
         for index in range(3):
-            self._record(self._ambiguous(f"f{index}.png", color=(index, 0, 0)))
+            self._record(
+                self._ambiguous(f"f{index}.png", color=(index, 0, 0)),
+                at=f"2026-10-22T00:00:0{index}.000000+00:00",
+            )
         first = await self._list("?limit=1")
         cursor = first["next_cursor"]
         self.assertTrue(cursor)
@@ -283,7 +306,10 @@ class TestQueueReads(ReviewRoutesTestCase):
             item["id"], {**self._body(detail, observed, "unresolved")}
         )
         self.assertEqual(status, 200, data)
-        self._record(self._ambiguous("late.png", color=(9, 9, 9)))
+        self._record(
+            self._ambiguous("late.png", color=(9, 9, 9)),
+            at="2026-10-22T00:00:03.000000+00:00",
+        )
         rows = self._items()
         status, data = await self._json("GET", f"{ITEMS_URL}?limit=1&cursor={cursor}")
         self.assertEqual(status, 200, data)
@@ -324,6 +350,24 @@ class TestQueueReads(ReviewRoutesTestCase):
         self.assertEqual(data["library_epoch"], "00000000-0000-4000-8000-000000000000")
         self._no_paths()
 
+    async def test_cursor_pages_same_tick_items_in_id_order(self):
+        # #687: items recorded in one clock tick paginate in (created_at, id) order.
+        self._require_routes()
+        frozen = "2026-10-22T00:00:00.000000+00:00"
+        ids = iter(f"{c * 8}-{c * 4}-4{c * 3}-8{c * 3}-{c * 12}" for c in "cba")
+        with (
+            patch("database.review.utc_now_iso", return_value=frozen),
+            patch("database.review._new_id", side_effect=lambda: next(ids)),
+        ):
+            for index in range(3):
+                self._record(self._ambiguous(f"f{index}.png", color=(index, 0, 0)))
+        page = await self._list("?limit=1")
+        seen = [page["items"][0]["filename"]]
+        while page["next_cursor"]:
+            page = await self._list(f"?limit=1&cursor={page['next_cursor']}")
+            seen.extend(item["filename"] for item in page["items"])
+        self.assertEqual(seen, ["f2.png", "f1.png", "f0.png"])
+
     async def test_detail_size_cap_and_limited_item_has_no_candidates(self):
         self._require_routes()
         self._roots()
@@ -341,8 +385,14 @@ class TestQueueReads(ReviewRoutesTestCase):
         with patch.object(
             review_capture_module, "canonical_evidence", side_effect=capped
         ):
-            self.assertEqual(self._record_raw(str(limited)), "limited")
-        self._record(self._ambiguous("two.png"))
+            self.assertEqual(
+                self._record_raw(str(limited), at="2026-10-22T00:00:00.000000+00:00"),
+                "limited",
+            )
+        self._record(
+            self._ambiguous("two.png"),
+            at="2026-10-22T00:00:01.000000+00:00",
+        )
         items = (await self._list())["items"]
         self.assertEqual([i["limited"] for i in items], [True, False])
         detail = await self._detail(items[0]["id"])
