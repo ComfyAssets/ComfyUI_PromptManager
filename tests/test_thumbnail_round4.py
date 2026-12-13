@@ -302,6 +302,36 @@ class TestRecoveryNeverWalksThroughALink(MoveCase):
         self.assertTrue((elsewhere / "a_thumb.webp").is_file())
         self.assertTrue((elsewhere / "a.pm-move-0123abcd.tmp").is_file())
 
+    @needs_symlinks
+    def test_a_non_canonical_spelling_is_refused(self):
+        # Review 4: a trailing separator made lstat follow the link.
+        import shutil
+
+        shutil.rmtree(self.old_store)
+        elsewhere = Path(self.tmpdir) / "elsewhere"
+        (elsewhere / "a.pm-move-0123abcd.tmp").parent.mkdir(parents=True)
+        (elsewhere / "a.pm-move-0123abcd.tmp").write_bytes(b"t")
+        link_dir(self, self.old_store, elsewhere)
+        preview_store.configure(
+            {"mode": "folder", "path": str(self.folder), "id": "x"}, check=False
+        )
+        self.recover(
+            {"mode": "source", "path": None},
+            str(self.old_store) + os.sep,
+            elsewhere,
+        )
+        self.assertTrue((elsewhere / "a.pm-move-0123abcd.tmp").is_file())
+
+    def test_a_confinement_failure_keeps_the_journal(self):
+        from py.api import thumbnail_move_files as files
+
+        self.folder.mkdir()
+        pl.init_folder(str(self.folder), created_by_pm=True)
+        key = self.folder / "output-0123abcd"
+        key.mkdir()
+        with patch.object(files, "_confined", lambda *_a, **_k: False):
+            self.recover({"mode": "folder", "path": str(self.folder)}, key)
+
 
 class TestTheCopyInputIsARealFile(MoveCase):
     """Item 4: ``copy_one`` refuses a source that is a link or not a

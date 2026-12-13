@@ -74,7 +74,10 @@ class ThumbnailMoveRecoveryMixin:
             if root is None or _linked_store(store, root):
                 complete = False  # not a store this move could have made
                 continue
-            if not os.path.isdir(store) or not files._confined(store, root):
+            if not files._confined(store, root):
+                complete = False  # refused: the journal stays (review 4)
+                continue
+            if not os.path.isdir(store):
                 continue
             self._remove_named(store, root, files.MOVE_TEMP.search)
         for created in reversed(journal.get("created_dirs") or []):
@@ -82,7 +85,10 @@ class ThumbnailMoveRecoveryMixin:
             if root is None or _linked_store(created, root):
                 complete = False
                 continue
-            if not os.path.isdir(created) or not files._confined(created, root):
+            if not files._confined(created, root):
+                complete = False
+                continue
+            if not os.path.isdir(created):
                 continue
             self._remove_named(
                 created,
@@ -113,6 +119,10 @@ class ThumbnailMoveRecoveryMixin:
         anything is looked at (#685): a key folder directly in the folder it
         moved to, or the own ``thumbnails`` folder of a listed source."""
         if not isinstance(store, str):
+            return None
+        # Only the one spelling a move writes (review 4): no trailing
+        # separator or other form that would be looked up differently.
+        if not os.path.isabs(store) or store != os.path.normpath(store):
             return None
         return self._store_root(Path(store), folder)
 
