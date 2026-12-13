@@ -119,6 +119,10 @@ MESSAGES = {
         "This folder contains an image source. Choose a folder beside it instead.",
     ),
     "location-same": (400, "Thumbnails are already stored here."),
+    "location-changed": (
+        409,
+        "A thumbnail folder changed since the review. Review the move again.",
+    ),
     "location-linked-store": (
         409,
         "A folder Prompt Manager would use inside it is a link. Remove the link "

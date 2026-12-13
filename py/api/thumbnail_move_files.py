@@ -292,7 +292,37 @@ def refuse_links(base, relative_dir):
             raise CopyFailed("a link in the destination")
 
 
-def copy_one(source, destination, size, mtime_ns, created, *, within, long_paths=None):
+def _require_regular(source, base=None):
+    """Raise CopyFailed unless *source* is a regular file and not a link,
+    looked at with lstat before it is opened (#685 round 4); with *base*
+    (its old store), nothing on the way down from it is a link either."""
+    try:
+        if base is not None and preview_location.first_link(base, source):
+            raise CopyFailed("a link in the old folder; left as it is")
+        info = os.lstat(source)
+    except FileNotFoundError as error:
+        raise CopyFailed("Could not be read; made again on view") from error
+    except (OSError, ValueError) as error:
+        raise CopyFailed("Could not be read; made again on view") from error
+    attributes = getattr(info, "st_file_attributes", 0)
+    if (
+        not stat_module.S_ISREG(info.st_mode)
+        or attributes & preview_location.FILE_ATTRIBUTE_REPARSE_POINT
+    ):
+        raise CopyFailed("Not a regular file; left as it is")
+
+
+def copy_one(
+    source,
+    destination,
+    size,
+    mtime_ns,
+    created,
+    *,
+    within,
+    long_paths=None,
+    source_base=None,
+):
     """Copy one preview; returns ``"moved"`` or ``"skipped"`` (already
     there). Raises CopyFailed (this file, or a destination that does not
     resolve inside *within*) or FolderGone (the destination)."""
@@ -315,6 +345,7 @@ def copy_one(source, destination, size, mtime_ns, created, *, within, long_paths
         and existing.st_mtime_ns == wanted
     ):
         return "skipped"
+    _require_regular(source, source_base)
     temp = destination.with_name(
         destination.name + MOVE_TEMP_SUFFIX.format(token=secrets.token_hex(4))
     )

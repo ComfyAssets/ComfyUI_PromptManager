@@ -4,6 +4,8 @@
   startup rules run again before it is ever available.
 - A key folder that is a link is refused before anything follows it.
 - Recovery never walks through a link a journal names.
+- The move copies only regular files, and checks the old store root again
+  when it starts.
 """
 
 import json
@@ -290,6 +292,85 @@ class TestRecoveryNeverWalksThroughALink(MoveCase):
         self.recover({"mode": "source", "path": None}, self.old_store, elsewhere)
         self.assertTrue((elsewhere / "a_thumb.webp").is_file())
         self.assertTrue((elsewhere / "a.pm-move-0123abcd.tmp").is_file())
+
+
+class TestTheCopyInputIsARealFile(MoveCase):
+    """Item 4: ``copy_one`` refuses a source that is a link or not a
+    regular file, without following it; the old store root is checked again
+    at the start in both directions."""
+
+    async def start(self, plan):
+        resp = await self.post(
+            START, {"mode": "move", "token": plan["token"], "confirmed": True}
+        )
+        return resp.status, await resp.json()
+
+    @needs_symlinks
+    async def test_a_preview_swapped_for_a_link_is_never_read(self):
+        status, plan = await self.plan(self.at(self.folder))
+        self.assertEqual(status, 200, plan)
+        preview = self.old_store / "a_thumb.webp"
+        sample = Path(self.tmpdir) / "unrelated.bin"
+        sample.write_bytes(b"S" * preview.stat().st_size)
+        preview.unlink()
+        preview.symlink_to(sample)
+        with FollowSpy(preview, sample) as spy:
+            status, body = await self.start(plan)
+            self.assertEqual(status, 202, body)
+            job = self.api._jobs.get(body["job"]["id"])
+            await job.task
+        self.assertEqual(spy.following(), [])
+        copied = self.folder / plan["sources"][0]["key"] / "a_thumb.webp"
+        self.assertFalse(copied.exists())
+        self.assertTrue(sample.read_bytes().startswith(b"S"))
+
+    def test_copy_one_refuses_a_link_or_a_special_file(self):
+        from py.api import thumbnail_move_files as files
+
+        self.folder.mkdir()
+        pl.init_folder(str(self.folder), created_by_pm=True)
+        within = files.StoreRoot.folder(str(self.folder))
+        destination = self.folder / "output-0123abcd" / "a_thumb.webp"
+        destination.parent.mkdir()
+        cases = {"a folder": self.old_store / "sub"}
+        if hasattr(os, "symlink"):
+            link = self.old_store / "link_thumb.webp"
+            link.symlink_to(self.old_store / "a_thumb.webp")
+            cases["a link"] = link
+        if hasattr(os, "mkfifo"):
+            fifo = self.old_store / "fifo_thumb.webp"
+            os.mkfifo(fifo)
+            cases["a fifo"] = fifo
+        for name, source in cases.items():
+            with self.subTest(source=name):
+                # The size the link's target has: only the link check stops it.
+                size = source.stat().st_size if name == "a link" else 1
+                with self.assertRaises(files.CopyFailed):
+                    files.copy_one(source, destination, size, 0, [], within=within)
+                self.assertFalse(destination.exists())
+
+    @needs_symlinks
+    async def test_an_old_source_store_swapped_for_a_link_is_refused(self):
+        status, plan = await self.plan(self.at(self.folder))
+        self.assertEqual(status, 200, plan)
+        moved = Path(self.tmpdir) / "moved-store"
+        self.old_store.rename(moved)
+        link_dir(self, self.old_store, moved)
+        status, body = await self.start(plan)
+        self.assertEqual((status, body["code"]), (409, "location-changed"))
+
+    @needs_symlinks
+    async def test_an_old_key_folder_swapped_for_a_link_is_refused(self):
+        there, job = await self.move(self.at(self.folder))
+        self.assertEqual(job.state, "finished", job.log)
+        status, plan = await self.plan({"mode": "source"})
+        self.assertEqual(status, 200, plan)
+        key = self.folder / there["sources"][0]["key"]
+        moved = Path(self.tmpdir) / "moved-key"
+        key.rename(moved)
+        link_dir(self, key, moved)
+        status, body = await self.start(plan)
+        self.assertEqual((status, body["code"]), (409, "location-changed"))
 
 
 if __name__ == "__main__":

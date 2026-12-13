@@ -378,6 +378,7 @@ class ThumbnailMoveMixin:
                 mtime_ns,
                 [],
                 within=within,
+                source_base=source.old_store,
             )
         except files.CopyFailed as error:
             return "errors", str(error)
@@ -691,7 +692,24 @@ def plan_still_safe(plan):
         base = plan.target["path"] if plan.to_folder else source.root
         if move_plan.store_linked(base, source.new_store):
             return "location-linked-store"
+    # The old stores too, in both directions (round 4): each is still its
+    # store root's own, with no link on the way.
+    for source in plan.sources:
+        if source.old_store and not _old_store_unchanged(plan, source):
+            return "location-changed"
     return None
+
+
+def _old_store_unchanged(plan, source):
+    if plan.old.mode == preview_store.FOLDER_MODE:
+        root = files.StoreRoot.folder(plan.old.path)
+    else:
+        root = files.StoreRoot.of_source(source.root)
+    try:
+        root.check(source.old_store)
+        return not preview_location.is_link_like(source.old_store)
+    except (preview_location.NotAllowed, OSError):
+        return False
 
 
 def target_still_allowed(path, reviewed):
