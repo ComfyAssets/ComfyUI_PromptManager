@@ -6134,6 +6134,20 @@ anywhere else. The setting is `thumbnails.location` in config.json, and only the
     included) or the default that is spelled as, or resolves to, a network or device path, or is on a remote
     (mapped) drive on Windows, is refused; a refused root is logged at startup by name. The one decision point is
     `thumbnail_roots.on_network_share`, tested by `TestNetworkShareRoots`.
+  - Review round 3: the text-only overlap with a rejected folder applies to moves only, so a valid folder (listed
+    child or default) is available after the import and the startup check. Source checks, source settings and Move
+    library compare with an untrusted folder by text (`preview_store.in_thumbnail_folder`). The rule runs again in
+    every probe check, before a prune (and before each file it removes) and before a move reads the old stores; a
+    failure makes the folder `not-allowed`. A linked marker raises `NotAllowed` before it is read (the plan answers
+    `location-not-allowed`, the folder state `invalid`); the lock is looked at with `lstat`; free space and the
+    volume are measured from the nearest real folder, never a linked key folder. Recreate folder and Use this folder
+    apply every startup rule (served, node folder, …) first. A copy removes only a temp it made, and sets times
+    without following links (Windows: `os.utime` has no `follow_symlinks=False`, the temp is checked as a plain
+    file). The drive type is checked before any folder I/O and on the resolved path; root-relative Windows entries
+    are refused; superscript device digits (`COM¹`) are reserved names. Leaving a rejected folder, the plan sends
+    `from.left_in_place` and the review says nothing there is removed. Tests: the round-3 classes of
+    `tests/test_thumbnail_rejected_folder.py`. On Linux and macOS a mounted network filesystem cannot be told apart
+    from a local folder; README and CHANGELOG say so.
   - The System notice and the startup log say a security update limits where thumbnails may be kept, and give the
     two ways out (list the parent and restart, or change the location); a network folder can only change.
 

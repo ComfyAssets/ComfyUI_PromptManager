@@ -378,12 +378,14 @@ def _anchored_default(default):
 
 
 def _allowed_default(absolute, default):
+    if thumbnail_roots.is_remote_drive(absolute):
+        return None  # the drive type first, before the folder is looked at
     expected = _anchored_default(default)
     if expected is None:
         return None
-    # Never through a link: the default and the data/ folder holding it are
-    # real folders (or still missing, to be made).
-    if _linked(absolute) or _linked(os.path.dirname(absolute)):
+    # Never through a link: the data/ folder holding the default, then the
+    # default itself, are real folders (or still missing, to be made).
+    if _linked(os.path.dirname(absolute)) or _linked(absolute):
         return None
     resolved = os.path.realpath(absolute)
     if thumbnail_roots.on_network_share(absolute, resolved):
@@ -433,6 +435,8 @@ def allowed_folder(path, *, roots=None, default=library_location._UNSET):
     root = _lexical_root(absolute, listed)
     if root is None:
         return None
+    if thumbnail_roots.is_remote_drive(absolute):
+        return None  # the drive type first, before the folder is looked at
     if not thumbnail_roots.root_still_usable(root) or _linked(absolute):
         return None
     resolved = os.path.realpath(absolute)
@@ -647,7 +651,11 @@ def marker_path(folder):
 
 def read_marker(folder):
     """The marker in *folder* as a dict, or None (absent or unreadable as
-    ours). OSError other than "not found" propagates (an unreachable share)."""
+    ours). OSError other than "not found" propagates (an unreachable share).
+    A marker that is a link, junction or reparse point raises NotAllowed
+    before anything is read through it (#685)."""
+    if _linked(marker_path(folder)):
+        raise NotAllowed("a linked marker")
     try:
         with open(marker_path(folder), "r", encoding="utf-8") as handle:
             text = handle.read(MAX_MARKER_BYTES + 1)
@@ -738,14 +746,14 @@ def _break_stale_lock(lock):
     """Remove *lock* when it is older than MARKER_LOCK_STALE (its writer
     died); a lock that changed since it was looked at is left alone."""
     try:
-        before = os.stat(lock)
+        before = os.lstat(lock)  # never through a link (#685)
     except FileNotFoundError:
         return
     if time.time() - before.st_mtime < MARKER_LOCK_STALE:
         return
     logger.warning(f"Taking over a stale thumbnail folder lock: {lock}")
     try:
-        after = os.stat(lock)
+        after = os.lstat(lock)
         if (after.st_ino, after.st_mtime_ns) == (before.st_ino, before.st_mtime_ns):
             os.unlink(lock)
     except FileNotFoundError:
@@ -852,7 +860,10 @@ def folder_state(path, expected_id):
         return False, "invalid", None
     if not stat_module.S_ISDIR(info.st_mode):
         return False, "invalid", None
-    marker = read_marker(path)
+    try:
+        marker = read_marker(path)
+    except NotAllowed:
+        return False, "invalid", None
     if marker is None:
         return False, "missing", None
     if marker["id"] != expected_id:
@@ -973,7 +984,8 @@ def location_problem(path, *, purpose, context, timeout=VALIDATION_TIMEOUT):
     code = form_problem(path, flavor=flavor)
     if code is not None:
         return code
-    code = rejected_overlap(path, context.rejected_path)
+    # A move only: at startup the folder in use is the one being checked.
+    code = rejected_overlap(path, context.rejected_path) if purpose == "move" else None
     if code is not None:
         return code
     path = flavor.abspath(path)
@@ -986,6 +998,8 @@ def location_problem(path, *, purpose, context, timeout=VALIDATION_TIMEOUT):
         return _timed(
             lambda: _checked_problem(path, purpose, context, default), timeout
         )
+    except NotAllowed:
+        return "location-not-allowed"  # a linked marker inside (#685)
     except (TimeoutError, OSError):
         return "location-unavailable"
 

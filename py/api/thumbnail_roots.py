@@ -35,7 +35,11 @@ FILE_ATTRIBUTE_REPARSE_POINT = 0x400
 DRIVE_REMOTE = 4  # GetDriveTypeW: a mapped network drive
 
 
-RESERVED = re.compile(r"^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$", re.IGNORECASE)
+# Windows device names, with the superscript digits it also reserves.
+RESERVED = re.compile(
+    r"^(con|prn|aux|nul|com[1-9\u00b9\u00b2\u00b3]|lpt[1-9\u00b9\u00b2\u00b3])(\..*)?$",
+    re.IGNORECASE,
+)
 BAD_CHARS = re.compile(r'[<>:"|?*\x00-\x1f]')
 _SEPARATORS = ("\\", "/")
 
@@ -103,12 +107,15 @@ def _is_link_like(path):
     return bool(is_junction and is_junction(path))
 
 
-def _root_problem(entry):
-    """Why a listed entry is not a usable root (a log reason), or None."""
+def _root_problem(entry, *, windows=None):
+    """Why a listed entry is not a usable root (a log reason), or None. The
+    text and the drive type are checked before the folder is looked at."""
     if is_network_path(entry) or is_device_path(entry):
         return "a network or device path"
-    if not os.path.isabs(entry):
+    if not is_absolute(entry, windows=windows):
         return "not an absolute path"
+    if is_remote_drive(entry):
+        return "on a network share (thumbnails cannot live on a network share)"
     try:
         if _is_link_like(entry):
             return "a link"
@@ -120,6 +127,16 @@ def _root_problem(entry):
     if on_network_share(entry, resolved):
         return "on a network share (thumbnails cannot live on a network share)"
     return None
+
+
+def is_absolute(entry, *, windows=None):
+    """Absolute with a drive on Windows: a root-relative ``\\x`` or ``/x``
+    (relative to the current drive) is refused on every Python version."""
+    windows = os.name == "nt" if windows is None else windows
+    if windows:
+        drive, rest = ntpath.splitdrive(entry)
+        return bool(drive) and rest.startswith(_SEPARATORS)
+    return os.path.isabs(entry)
 
 
 def is_remote_drive(path):
@@ -149,6 +166,7 @@ def on_network_share(spelled, resolved):
         or is_network_path(resolved)
         or is_device_path(resolved)
         or is_remote_drive(spelled)
+        or is_remote_drive(resolved)
     )
 
 
@@ -156,6 +174,8 @@ def root_still_usable(root):
     """Whether a root is still the real folder it was at startup: its
     spelling is not a link and resolves to the same path. Checked at each
     use, not only when the list was read."""
+    if is_remote_drive(root.spelling):
+        return False  # before the folder is looked at
     try:
         if _is_link_like(root.spelling):
             return False

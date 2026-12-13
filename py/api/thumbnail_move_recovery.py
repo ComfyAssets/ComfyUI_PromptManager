@@ -217,8 +217,15 @@ class ThumbnailMoveRecoveryMixin:
         folder = setting.path
         if not _may_touch(setting):
             return "location-not-allowed"
+        code = self._startup_rules(folder)
+        if code is not None:
+            return code
         if os.path.isdir(folder):
-            if preview_location.read_marker(folder) is not None:
+            try:
+                marker = preview_location.read_marker(folder)
+            except preview_location.NotAllowed:
+                return "location-not-allowed"
+            if marker is not None:
                 return "location-has-marker"
             if not preview_location.holds_only_metadata(folder):
                 return "location-not-empty"
@@ -260,13 +267,27 @@ class ThumbnailMoveRecoveryMixin:
             return "location-same"
         if not _may_touch(setting):
             return "location-not-allowed"
+        code = self._startup_rules(setting.path)
+        if code is not None:
+            return code
         try:
             marker = preview_location.read_marker(setting.path)
+        except preview_location.NotAllowed:
+            return "location-not-allowed"
         except OSError:
             return "location-unavailable"
         if marker is None:
             return "location-unavailable"
         return self._commit_location_id(marker["id"])
+
+    def _startup_rules(self, folder):
+        """Every rule a folder in use must meet (served, node folder, holds a
+        source and so on), applied before Recreate or Use this folder changes
+        or publishes anything (#685); None when it meets them."""
+        context = self._thumbnail_location_context()
+        return preview_location.location_problem(
+            folder, purpose="startup", context=context
+        )
 
     def _commit_location_id(self, marker_id):
         from ..config import PromptManagerConfig

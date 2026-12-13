@@ -42,7 +42,12 @@ class ThumbnailPruneMixin:
         location = preview_store.current()
         if setting.mode != preview_store.FOLDER_MODE or not location.available:
             return []
-        marker = preview_location.read_marker(setting.path) or {}
+        if not preview_store.recheck():
+            return []  # the folder no longer passes the rule (#685)
+        try:
+            marker = preview_location.read_marker(setting.path) or {}
+        except preview_location.NotAllowed:
+            return []  # never read through a linked marker (#685)
         install = setting.install
         return self._unlisted_keys(setting, location, marker.get("keys") or {}, install)
 
@@ -143,7 +148,10 @@ class ThumbnailPruneMixin:
         """Remove the previews and temps of one key folder; ``(removed, failed)``."""
         removed = failed = 0
         store = Path(store)
+        root = files.StoreRoot.folder(os.path.dirname(store))
         if not store.is_dir() or preview_location.is_link_like(store):
+            return 0, 0
+        if not files._confined(store, root):
             return 0, 0
         for current, dirs, names in os.walk(store):
             dirs[:] = [
@@ -155,6 +163,8 @@ class ThumbnailPruneMixin:
                     continue
                 if preview_location.is_link_like(path):
                     continue
+                if not files._confined(path, root):
+                    continue  # checked before each removal (#685)
                 if files.remove_file(path):
                     removed += 1
                 else:

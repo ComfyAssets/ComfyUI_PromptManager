@@ -227,7 +227,9 @@ def refresh():
     parsed = _parsed
     if parsed.mode != FOLDER_MODE or parsed.problem is not None:
         return parsed.mode == SOURCE_MODE
-    if not _verified and not _verify_in_force(parsed):
+    # The rule again at every check (#685): a listed root that changed, or
+    # a folder turned into a link, makes the folder unavailable.
+    if not _verify_in_force(parsed):
         return False
     try:
         (available, problem, marker), order = _probe.ordered_check(
@@ -238,6 +240,34 @@ def refresh():
         order = _probe.latest_order()
     _set_state(parsed, available, problem, marker, order)
     return available
+
+
+def in_thumbnail_folder(path, *, either_way=False):
+    """Whether *path* lies in the thumbnail folder in use (or, with
+    *either_way*, holds it). A folder that passed the rule is compared on
+    disk; one that is not (or not yet) trusted by text only, so it is never
+    resolved or looked at (#685)."""
+    trusted = trusted_folder()
+    if trusted:
+        inside = preview_location._inside
+        return inside(path, [trusted]) or (either_way and inside(trusted, [path]))
+    rejected = rejected_folder()
+    if not rejected:
+        return False
+    text_inside = preview_location._text_inside
+    return text_inside(str(path), rejected) or (
+        either_way and text_inside(rejected, str(path))
+    )
+
+
+def recheck():
+    """Apply the allowed-folder rule to the folder in use again, bounded
+    (before a prune or a move reads it); True when it still passes. A folder
+    that fails is unavailable from now on."""
+    parsed = _parsed
+    if parsed.mode != FOLDER_MODE or parsed.problem is not None:
+        return False
+    return _verify_in_force(parsed)
 
 
 def _verify_in_force(parsed):
@@ -646,7 +676,10 @@ def make_parent(dst, location=None):
     with store_io():
         if not location.available or not folder.is_dir():
             raise FileNotFoundError(errno.ENOENT, "thumbnail folder unavailable")
-        marker = preview_location.read_marker(str(folder))
+        try:
+            marker = preview_location.read_marker(str(folder))
+        except preview_location.NotAllowed:
+            marker = None
         if marker is None or marker.get("id") != _parsed.id:
             note_failure()
             raise FileNotFoundError(errno.ENOENT, "thumbnail folder unavailable")

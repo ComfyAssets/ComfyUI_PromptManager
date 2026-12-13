@@ -314,8 +314,10 @@ def copy_one(source, destination, size, mtime_ns, created, *, within, long_paths
     temp = destination.with_name(
         destination.name + MOVE_TEMP_SUFFIX.format(token=secrets.token_hex(4))
     )
+    created = False
     try:
         _copy_exclusive(source, temp)
+        created = True
         if os.stat(temp, follow_symlinks=False).st_size != size:
             raise CopyFailed("The copy did not match; made again on view")
         _set_mtime(temp, wanted)
@@ -325,15 +327,15 @@ def copy_one(source, destination, size, mtime_ns, created, *, within, long_paths
             raise CopyFailed("Outside the thumbnail folder; left as it is")
         os.replace(temp, destination)
     except CopyFailed:
-        _unlink(temp, within=within)
+        _unlink_created(temp, created, within)
         raise
     except FileNotFoundError as error:
-        _unlink(temp, within=within)
+        _unlink_created(temp, created, within)
         if not Path(source).exists():
             raise CopyFailed("Could not be read; made again on view") from error
         raise FolderGone(str(error)) from error
     except OSError as error:
-        _unlink(temp, within=within)
+        _unlink_created(temp, created, within)
         if error.errno in (errno.ENOSPC, errno.EDQUOT, errno.EROFS):
             raise FolderGone(str(error)) from error
         raise CopyFailed("Could not be copied; made again on view") from error
@@ -358,8 +360,23 @@ def _copy_exclusive(source, temp):
     closed before anything renames or removes it (Windows)."""
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
     handle = os.open(temp, flags, 0o644)
-    with os.fdopen(handle, "wb") as out, open(source, "rb") as src:
-        shutil.copyfileobj(src, out)
+    try:
+        with os.fdopen(handle, "wb") as out, open(source, "rb") as src:
+            shutil.copyfileobj(src, out)
+    except BaseException:
+        # Ours (just made): removed once its handle is closed.
+        try:
+            os.unlink(temp)
+        except OSError:
+            pass  # swept with the temps at the next start
+        raise
+
+
+def _unlink_created(temp, created, within):
+    """Remove a temp only when this call made it: a name that was already
+    taken is someone else's file and stays (#685)."""
+    if created:
+        _unlink(temp, within=within)
 
 
 def _unlink(path, *, within):

@@ -87,10 +87,8 @@ def _inside_thumbnail_folder(path):
     """Whether *path* lies in the thumbnail folder in use (#320)."""
     from . import preview_store
 
-    setting = preview_store.setting()
-    if setting.mode != preview_store.FOLDER_MODE or not setting.path:
-        return False
-    return ll._inside_any(path, [setting.path])
+    # A folder that is not trusted is compared by text only (#685).
+    return preview_store.in_thumbnail_folder(path)
 
 
 def _plural(count, one, many=None):

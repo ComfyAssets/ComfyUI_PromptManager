@@ -215,7 +215,7 @@ Set `PROMPT_MANAGER_DATA_DIR` to an absolute folder to keep the library somewher
 
 ### Keeping thumbnails in another folder
 
-System > Sources & scans > Thumbnail location keeps thumbnails inside each source, or in one folder. The one folder is either the default folder next to your library, or a folder you name inside a folder you have allowed. To allow folders, list them in the `PROMPT_MANAGER_THUMBNAIL_ROOTS` environment variable before ComfyUI starts, separated by `;` on Windows and `:` on Linux and macOS. Each listed folder must already exist on a local drive. Network shares are refused, mapped drives included. The Location list then offers each of these folders, and you type the name of the folder Prompt Manager makes inside it.
+System > Sources & scans > Thumbnail location keeps thumbnails inside each source, or in one folder. The one folder is either the default folder next to your library, or a folder you name inside a folder you have allowed. To allow folders, list them in the `PROMPT_MANAGER_THUMBNAIL_ROOTS` environment variable before ComfyUI starts, separated by `;` on Windows and `:` on Linux and macOS. Each listed folder must already exist on a local drive. Network shares are refused: `\\server\share` paths, and mapped network drives on Windows. On Linux and macOS a mounted network filesystem looks like a local folder and cannot be told apart, so do not list one. The Location list then offers each of these folders, and you type the name of the folder Prompt Manager makes inside it.
 
 Windows, portable ComfyUI: add a line to `run_nvidia_gpu.bat` (or the `.bat` file you start ComfyUI with), before the line that starts it:
 

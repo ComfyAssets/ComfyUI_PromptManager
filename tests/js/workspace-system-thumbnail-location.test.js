@@ -107,6 +107,11 @@ test('the review of a move back names the folder and the removed sources', async
     const plain = Object.fromEntries(reviewRows({ ...PLAN, from: { mode: 'folder', path: '/data/thumbnails' },
         to: { mode: 'source', path: null }, unlisted: [], totals: { sources: 1, files: 1, bytes: 10 } }));
     assert.match(plain['Removed after the move'][0], /Prompt Manager created it\.$/);
+    // #685: leaving a folder that is not allowed removes nothing there.
+    const left = Object.fromEntries(reviewRows({ ...PLAN, from: { mode: 'folder', path: 'D:\\Old', left_in_place: true },
+        to: { mode: 'source', path: null }, unlisted: [], totals: { sources: 1, files: 0, bytes: 0, orphans: 3 } }));
+    assert.match(left['Removed after the move'][0], /^Nothing\. The old folder is not an allowed folder, so it is left in place/);
+    assert.deepEqual(left['Removed after the move'][1], []);
     const fresh = Object.fromEntries(reviewRows({ ...PLAN, to: { mode: 'folder', path: '/d', default: true, will_create: true } }));
     assert.equal(fresh.To, '/d (new, next to your library)');
 });
@@ -122,8 +127,8 @@ test('the notice says why the folder is unavailable', async () => {
     const refused = noticeText({ ...FOLDER, path: 'D:\\Old\\thumbs', problem: 'not-allowed' });
     assert.match(refused, /^D:\\Old\\thumbs is not in a folder allowed to hold thumbnails\. A security update/);
     assert.match(refused, /A security update limits where thumbnails may be kept\./);
-    assert.match(refused, /PROMPT_MANAGER_THUMBNAIL_ROOTS and restart ComfyUI; or change the location/);
-    assert.match(refused, /mapped drives included/);
+    assert.match(refused, /If the folder is otherwise fine, list the folder that holds it in PROMPT_MANAGER_THUMBNAIL_ROOTS/);
+    assert.match(refused, /cannot help a folder that is a link, one on a network share \(mapped drives included\) or one whose name is longer than 64 characters/);
     for (const path of ['\\\\nas\\share\\thumbs', '//nas/share/thumbs']) {
         const text = noticeText({ ...FOLDER, path, problem: 'not-allowed' });
         assert.match(text, /is on a network share\. A security update/);

@@ -11,9 +11,9 @@ Thank you to everyone whose pull requests are part of these releases. They are n
 These changes were made at the request of the Comfy Registry security review.
 
 - **🔒 Thumbnail folder**: the folder that holds thumbnails is chosen from allowed locations only: the default folder next to your library, or a folder you name inside a folder listed in the new `PROMPT_MANAGER_THUMBNAIL_ROOTS` setting. System no longer takes a typed folder path ([#685](https://github.com/ComfyAssets/ComfyUI_PromptManager/issues/685))
-- **🌐 Network folders refused**: thumbnails can no longer be kept on a network share, mapped drives included ([#685](https://github.com/ComfyAssets/ComfyUI_PromptManager/issues/685))
-- **📄 No host paths in the marker**: the thumbnail folder's `.promptmanager-thumbnails.json` no longer records your folder paths or file ids, and older markers are rewritten without them ([#685](https://github.com/ComfyAssets/ComfyUI_PromptManager/issues/685))
-- **🛡️ Requests from the page only**: the requests that choose, move or start thumbnail work are accepted only from the Prompt Manager page itself ([#685](https://github.com/ComfyAssets/ComfyUI_PromptManager/issues/685))
+- **🌐 Network folders refused**: thumbnails can no longer be kept on a network share: `\\server\share` paths everywhere, and mapped network drives on Windows. On Linux and macOS a mounted network filesystem looks like any local folder and cannot be told apart, so do not list one ([#685](https://github.com/ComfyAssets/ComfyUI_PromptManager/issues/685))
+- **📄 No host paths in the marker**: the thumbnail folder's `.promptmanager-thumbnails.json` no longer records your folder paths or file ids; an older marker is rewritten without them the next time Prompt Manager writes it ([#685](https://github.com/ComfyAssets/ComfyUI_PromptManager/issues/685))
+- **🛡️ Same-origin requests**: the requests that choose or move the thumbnail folder and start thumbnail jobs must be JSON requests whose browser origin is the ComfyUI server itself, the check "Show in folder" already uses. It stops other websites from sending them through your browser; it is not a login ([#685](https://github.com/ComfyAssets/ComfyUI_PromptManager/issues/685))
 
 ### Upgrading
 

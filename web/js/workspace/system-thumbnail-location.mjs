@@ -42,6 +42,8 @@ export const ROOTS_ENV = 'PROMPT_MANAGER_THUMBNAIL_ROOTS';
 export const ROOTS_HINT = `To keep thumbnails in another folder, list the folder that holds it in ${ROOTS_ENV} and `
     + 'restart ComfyUI.';
 const NOT_ALLOWED = 'Originals are shown and nothing is written there.';
+export const LEFT_IN_PLACE = 'Nothing. The old folder is not an allowed folder, so it is left in place as it is; '
+    + 'remove it yourself when you no longer need it.';
 export const SECURITY = 'A security update limits where thumbnails may be kept.';
 const isNetworkPath = path => /^[\\/]{2}/.test(path || '');
 
@@ -136,7 +138,12 @@ export function reviewRows(plan) {
     const oldCopies = plan.from?.mode === 'folder'
         ? 'The thumbnail folders of these sources inside it. The folder itself is removed once empty if Prompt Manager created it'
         : 'The old copies in each source’s thumbnails folder';
-    rows.push(['Removed after the move', [removed.length ? `${oldCopies}, and:` : `${oldCopies}.`, removed]]);
+    if (plan.from?.left_in_place) {
+        // #685: a folder that is not allowed is never written to or removed from.
+        rows.push(['Removed after the move', [LEFT_IN_PLACE, []]]);
+    } else {
+        rows.push(['Removed after the move', [removed.length ? `${oldCopies}, and:` : `${oldCopies}.`, removed]]);
+    }
     if (totals.left_in_place > 0) {
         rows.push(['Left in place', [`${number(totals.left_in_place)} ${noun(totals.left_in_place, 'file')} that `
             + `${totals.left_in_place === 1 ? 'is' : 'are'} not ${totals.left_in_place === 1 ? 'a thumbnail' : 'thumbnails'}:`,
@@ -161,9 +168,10 @@ export function noticeText(location) {
     case 'not-allowed': return isNetworkPath(location.path)
         ? `${where} is on a network share. ${SECURITY} ${NOT_ALLOWED} Thumbnails can’t be kept on a network share: `
             + 'change the location to the default folder or inside each source.'
-        : `${where} is not in a folder allowed to hold thumbnails. ${SECURITY} ${NOT_ALLOWED} To keep it, list the `
-            + `folder that holds it in ${ROOTS_ENV} and restart ComfyUI; or change the location to the default folder `
-            + 'or inside each source. Network shares, mapped drives included, can’t hold thumbnails.';
+        : `${where} is not in a folder allowed to hold thumbnails. ${SECURITY} ${NOT_ALLOWED} If the folder is `
+            + `otherwise fine, list the folder that holds it in ${ROOTS_ENV} and restart ComfyUI. That cannot help a `
+            + 'folder that is a link, one on a network share (mapped drives included) or one whose name is longer than '
+            + '64 characters: change the location to the default folder or inside each source.';
     default: return `${where} is being checked. ${BACK}`;
     }
 }

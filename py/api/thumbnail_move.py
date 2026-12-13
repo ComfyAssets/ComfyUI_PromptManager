@@ -532,7 +532,10 @@ class ThumbnailMoveMixin:
         if folder:
             if not os.path.isdir(folder):
                 return False  # the old folder is not reachable: kept for later
-            folder_marker = preview_location.read_marker(folder) or {}
+            try:
+                folder_marker = preview_location.read_marker(folder) or {}
+            except preview_location.NotAllowed:
+                return True  # a linked marker: left as it is (#685)
             keys = folder_marker.get("keys") or {}
             stores += [
                 os.path.join(folder, key)

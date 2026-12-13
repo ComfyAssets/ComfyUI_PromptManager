@@ -337,3 +337,255 @@ class TestEveryThumbnailJobNeedsTheSameOrigin(MoveCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ── review round 3 ────────────────────────────────────────────────────
+
+
+class TestAValidFolderSurvivesStartup(MoveCase):
+    """Round 3 item 1: import then the startup check, before any probe."""
+
+    def start_with(self, folder):
+        folder.mkdir(parents=True, exist_ok=True)
+        marker_id = pl.init_folder(str(folder), created_by_pm=True)
+        value = {"mode": "folder", "path": str(folder), "id": marker_id}
+        with (
+            patch.object(PromptManagerConfig, "THUMBNAIL_LOCATION", value),
+            patch.object(preview_store._probe, "start"),
+        ):
+            self.api.use_preview_location()
+            return self.api.start_preview_location()
+
+    def test_a_listed_folder_and_the_default_are_available(self):
+        for folder in (self.folder, Path(pl.default_folder())):
+            with self.subTest(folder=folder):
+                location = self.start_with(folder)
+                self.assertEqual((location.available, location.problem), (True, None))
+
+    def test_an_unlisted_folder_is_not_allowed(self):
+        legacy = Path(self.tmpdir) / "legacy" / "thumbs"
+        legacy.mkdir(parents=True)
+        with patch.object(thumbnail_roots, "_roots", roots_for(legacy.parent)):
+            marker_id = pl.init_folder(str(legacy), created_by_pm=True)
+        value = {"mode": "folder", "path": str(legacy), "id": marker_id}
+        with (
+            patch.object(PromptManagerConfig, "THUMBNAIL_LOCATION", value),
+            patch.object(preview_store._probe, "start"),
+        ):
+            self.api.use_preview_location()
+            location = self.api.start_preview_location()
+        self.assertEqual((location.available, location.problem), (False, "not-allowed"))
+
+
+class TestOtherValidatorsNeverLookAtIt(LegacyCase):
+    """Round 3 item 2: source checks, source settings and Move library
+    compare with a rejected folder by text alone."""
+
+    async def test_source_and_library_checks_read_nothing_of_it(self):
+        from py.api import library_location, sources
+
+        self.use_legacy()
+        with PathSpy(self.legacy) as spy:
+            resp = await self.client.post(
+                "/prompt_manager/settings/validate-source",
+                json={"path": str(self.output_dir)},
+            )
+            self.assertEqual(resp.status, 200)
+            self.assertIsNone(sources.source_problem(str(self.output_dir))[0])
+            self.assertFalse(
+                library_location._inside_thumbnail_folder(
+                    str(Path(self.tmpdir) / "lib")
+                )
+            )
+            # Overlaps are still found, by text.
+            self.assertTrue(sources._holds_thumbnails(str(self.legacy / "x")))
+            self.assertTrue(sources._holds_thumbnails(str(self.legacy.parent)))
+            self.assertTrue(
+                library_location._inside_thumbnail_folder(str(self.legacy / "lib"))
+            )
+        self.assertEqual(spy.calls, [])
+
+
+class TestTheFolderInUseIsCheckedAgain(MoveCase):
+    """Round 3 item 3: the rule runs again in the probe, before a prune and
+    before a move reads the old stores."""
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.parent = Path(self.tmpdir) / "fast"
+        self.parent.mkdir()
+        self.roots = roots_for(self.tmpdir, self.output_dir, self.parent)
+        patcher = patch.object(thumbnail_roots, "_roots", self.roots)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.inside = self.parent / "thumbs"
+
+    def swap_parent_for_a_link(self):
+        moved = Path(self.tmpdir) / "fast-real"
+        self.parent.rename(moved)
+        try:
+            self.parent.symlink_to(moved, target_is_directory=True)
+        except OSError:
+            self.skipTest("symlinks not permitted")
+        return moved
+
+    @unittest.skipUnless(hasattr(os, "symlink"), "needs symlinks")
+    async def test_a_root_turned_into_a_link_makes_the_folder_unavailable(self):
+        _plan, job = await self.move(self.at(self.inside))
+        self.assertEqual(job.state, "finished", job.log)
+        self.assertTrue(preview_store.refresh())
+        moved = self.swap_parent_for_a_link()
+        self.assertFalse(preview_store.refresh())
+        self.assertEqual(preview_store.current().problem, "not-allowed")
+        self.assertEqual(self.api._prune_targets(), [])
+        # Leaving it reads and removes nothing there.
+        before = sorted(p.as_posix() for p in moved.rglob("*"))
+        status, plan = await self.plan({"mode": "source"})
+        self.assertEqual(status, 200, plan)
+        self.assertTrue(plan["from"]["left_in_place"])
+        _plan, job = await self.move({"mode": "source"})
+        self.assertEqual(job.state, "finished", job.log)
+        self.assertIn("the old folder was left in place", job.status_line)
+        self.assertEqual(sorted(p.as_posix() for p in moved.rglob("*")), before)
+
+
+class TestLinkedMetadataIsNeverFollowed(MoveCase):
+    """Round 3 item 4."""
+
+    @unittest.skipUnless(hasattr(os, "symlink"), "needs symlinks")
+    async def test_a_linked_marker_is_refused_without_reading_its_target(self):
+        self.folder.mkdir()
+        elsewhere = Path(self.tmpdir) / "elsewhere"
+        elsewhere.mkdir()
+        target = elsewhere / "marker.json"
+        target.write_text(json.dumps({"id": "x", "keys": {}}), encoding="utf-8")
+        try:
+            (self.folder / pl.MARKER_NAME).symlink_to(target)
+        except OSError:
+            self.skipTest("symlinks not permitted")
+        location = self.at(self.folder)
+        with PathSpy(target) as spy:
+            status, body = await self.plan(location)
+            self.assertEqual(
+                pl.folder_state(str(self.folder), "x")[:2], (False, "invalid")
+            )
+        self.assertEqual((status, body["code"]), (400, "location-not-allowed"))
+        self.assertEqual(spy.calls, [])
+
+    @unittest.skipUnless(hasattr(os, "symlink"), "needs symlinks")
+    def test_free_space_is_never_measured_through_a_linked_key_folder(self):
+        from py.api import thumbnail_move_plan as move_plan
+
+        self.folder.mkdir()
+        elsewhere = Path(self.tmpdir) / "other-disk"
+        elsewhere.mkdir()
+        key = self.folder / "output-0123abcd"
+        try:
+            key.symlink_to(elsewhere, target_is_directory=True)
+        except OSError:
+            self.skipTest("symlinks not permitted")
+        with PathSpy(elsewhere) as spy:
+            self.assertEqual(move_plan._existing_real(key / "a"), self.folder)
+            move_plan._free(str(key / "a"))
+            move_plan._volume(str(key / "a"))
+        self.assertEqual(spy.calls, [])
+
+    def test_a_linked_lock_is_looked_at_with_lstat(self):
+        self.folder.mkdir()
+        lock = self.folder / pl.MARKER_LOCK_NAME
+        lock.write_text("1", encoding="utf-8")
+        with patch.object(os, "stat", side_effect=AssertionError("followed")):
+            pl._break_stale_lock(str(lock))
+
+
+class TestRecreateAndAdoptApplyEveryRule(MoveCase):
+    """Round 3 item 5: a folder inside a source is refused by both."""
+
+    async def test_a_served_folder_is_never_recreated_or_adopted(self):
+        served = self.output_dir / "thumbs"
+        served.mkdir()
+        marker_id = pl.init_folder(str(served), created_by_pm=True)
+        preview_store.configure(
+            {"mode": "folder", "path": str(served), "id": marker_id}, check=False
+        )
+        served_marker = served / pl.MARKER_NAME
+        served_marker.unlink()
+        served.rmdir()
+        resp = await self.post("/prompt_manager/images/thumbnails/location/recreate")
+        self.assertEqual((await resp.json())["code"], "location-served")
+        self.assertFalse(served.exists())
+        served.mkdir()
+        (served / pl.MARKER_NAME).write_text(
+            json.dumps({"version": 1, "id": "other", "keys": {}}), encoding="utf-8"
+        )
+        resp = await self.post("/prompt_manager/images/thumbnails/location/adopt")
+        self.assertEqual((await resp.json())["code"], "location-served")
+        self.assertEqual(preview_store.setting().id, marker_id)
+
+
+class TestCopyTemporaries(MoveCase):
+    """Round 3 item 6: a temp name already taken is someone else's file."""
+
+    def test_a_colliding_temp_name_is_left_as_it_is(self):
+        self.folder.mkdir()
+        source = Path(self.tmpdir) / "a_thumb.webp"
+        source.write_bytes(b"new")
+        destination = self.folder / "a_thumb.webp"
+        taken = self.folder / "a_thumb.webp.pm-move-00000000.tmp"
+        taken.write_bytes(b"theirs")
+        with patch.object(files.secrets, "token_hex", lambda _n: "00000000"):
+            with self.assertRaises(files.CopyFailed):
+                files.copy_one(
+                    source,
+                    destination,
+                    3,
+                    0,
+                    [],
+                    within=files.StoreRoot.folder(self.folder),
+                )
+        self.assertEqual(taken.read_bytes(), b"theirs")
+        self.assertFalse(destination.exists())
+
+
+class TestNetworkChecksComeFirst(MoveCase):
+    """Round 3 item 7."""
+
+    def test_root_relative_windows_entries_are_refused(self):
+        for entry in ("\\fast", "/fast", "\\\\?\\C:\\x"):
+            with self.subTest(entry=entry):
+                self.assertNotEqual(
+                    thumbnail_roots._root_problem(entry, windows=True), None
+                )
+        self.assertEqual(
+            thumbnail_roots._root_problem("\\fast", windows=True),
+            "not an absolute path",
+        )
+
+    def test_the_drive_type_is_checked_before_the_folder(self):
+        with patch.object(thumbnail_roots, "is_remote_drive", lambda _p: True):
+            with PathSpy(self.tmpdir) as spy:
+                with self.assertLogs("prompt_manager.thumbnails", "WARNING"):
+                    roots = thumbnail_roots.load_roots(
+                        {thumbnail_roots.ROOTS_ENV: str(self.tmpdir)}
+                    )
+                self.assertIsNone(pl.allowed_folder(str(self.folder)))
+                self.assertIsNone(pl.allowed_folder(pl.default_folder()))
+        self.assertEqual(roots, ())
+        self.assertEqual(spy.calls, [])
+
+    def test_a_resolved_remote_drive_is_refused(self):
+        resolved = os.path.realpath(str(self.folder))
+        with patch.object(thumbnail_roots, "is_remote_drive", lambda p: p == resolved):
+            self.assertTrue(thumbnail_roots.on_network_share("C:\\x", resolved))
+
+
+class TestSuperscriptDeviceNames(unittest.TestCase):
+    """Round 3 item 9."""
+
+    def test_superscript_device_digits_are_refused(self):
+        for name in ("COM\u00b9", "lpt\u00b2", "com\u00b3.txt"):
+            with self.subTest(name=name):
+                self.assertEqual(
+                    thumbnail_roots.name_problem(name), "location-invalid-name"
+                )
+        self.assertIsNone(thumbnail_roots.name_problem("com10"))

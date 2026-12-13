@@ -153,10 +153,19 @@ def _is_network(path):
     return False
 
 
-def _volume(path):
+def _existing_real(path):
+    """*path* or its nearest existing ancestor that is not a link (#685: a
+    linked key folder never decides which disk is measured)."""
     current = Path(os.path.abspath(path))
-    while not current.exists() and current.parent != current:
+    while current.parent != current and (
+        not current.exists() or preview_location.is_link_like(current)
+    ):
         current = current.parent
+    return current
+
+
+def _volume(path):
+    current = _existing_real(path)
     try:
         return os.stat(current).st_dev
     except OSError:
@@ -164,9 +173,7 @@ def _volume(path):
 
 
 def _free(path):
-    current = Path(os.path.abspath(path))
-    while not current.exists() and current.parent != current:
-        current = current.parent
+    current = _existing_real(path)
     try:
         return shutil.disk_usage(current).free
     except OSError:
@@ -325,7 +332,11 @@ class ThumbnailMovePlanMixin:
     def _build_move_plan(self, target):
         """``(plan, payload)`` or a refusal code (blocking)."""
         old = preview_store.setting()
-        old_trusted = preview_store.trusted_folder() is not None
+        # The folder in use is checked again before its stores are read
+        # (#685); one that fails is left alone like any untrusted folder.
+        old_trusted = (
+            preview_store.trusted_folder() is not None and preview_store.recheck()
+        )
         location = preview_store.current()
         install = old.install or str(uuid.uuid4())
         target_path = resolved = None
@@ -358,14 +369,20 @@ class ThumbnailMovePlanMixin:
             target_path or ""
         ) == os.path.normcase(os.path.abspath(default))
         target_exists = bool(target_path) and os.path.isdir(target_path)
-        target_marker = (
-            preview_location.read_marker(target_path) if target_exists else None
-        )
+        try:
+            target_marker = (
+                preview_location.read_marker(target_path) if target_exists else None
+            )
+        except preview_location.NotAllowed:
+            return "location-not-allowed"  # a linked marker (#685)
         roots = [str(root) for root in self._get_all_output_dirs()]
         labels = self._source_labels(roots)
         old_keys = {}
         if old.mode == preview_store.FOLDER_MODE and location.available:
-            marker = preview_location.read_marker(old.path) or {}
+            try:
+                marker = preview_location.read_marker(old.path) or {}
+            except preview_location.NotAllowed:
+                marker, old_trusted = {}, False  # never read through a link
             old_keys = marker.get("keys") or {}
         new_keys = dict((target_marker or {}).get("keys") or {})
         taken = {
@@ -516,6 +533,9 @@ class ThumbnailMovePlanMixin:
                 "mode": plan.old.mode,
                 "path": plan.old.path,
                 "available": location.available,
+                # The move's cleanup decision (#685): a folder that is not
+                # allowed is left in place, nothing in it is removed.
+                "left_in_place": plan.from_folder and not plan.old_trusted,
             },
             "to": {
                 "mode": plan.target["mode"],
