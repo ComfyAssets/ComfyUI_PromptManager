@@ -8,6 +8,7 @@ import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from database.execution_history_schema import rotate_history_epoch
 from database.library_commands import LibraryCommandError
@@ -160,11 +161,29 @@ class TestClassifyAndApply(LibraryDeleteCase):
         )
 
     def test_apply_archives_paired_deletes_unpaired_and_skips_protected(self):
+        self._assert_apply_archives_paired_deletes_unpaired_and_skips_protected()
+
+    def test_apply_archives_paired_within_one_clock_tick(self):
+        # #689: Windows' coarse clock can return the same timestamp for pair
+        # creation and archive; the assertion must not rely on the clock moving.
+        frozen = "2026-10-28T00:00:00.000000+00:00"
+        with (
+            patch("database.pairs.utc_now_iso", return_value=frozen),
+            patch("database.library_archive.utc_now_iso", return_value=frozen),
+        ):
+            self._assert_apply_archives_paired_deletes_unpaired_and_skips_protected()
+
+    def _assert_apply_archives_paired_deletes_unpaired_and_skips_protected(self):
         plain = save(self.db, "Plain", tags=["red"])
         protected = save(self.db, "Guarded", tags=["__protected__"])
         positive, negative, pair = self.paired("Cat")
         self.image(plain, "a.png")
         self.image(positive, "b.png")
+        with self.db.model.get_connection() as conn:
+            conn.execute(
+                "UPDATE prompts SET updated_at=? WHERE id=?",
+                ("2001-01-01T00:00:00+00:00", positive),
+            )
         before = rows(self.db, "SELECT updated_at FROM prompts WHERE id=?", (positive,))
         result = self.apply([plain, protected, positive, 99999])
         self.assertEqual(
@@ -199,6 +218,14 @@ class TestClassifyAndApply(LibraryDeleteCase):
         )
         after = rows(self.db, "SELECT updated_at FROM prompts WHERE id=?", (positive,))
         self.assertNotEqual(before, after)
+        self.assertEqual(
+            after,
+            rows(
+                self.db,
+                f"SELECT archived_at FROM {ARCHIVE} WHERE prompt_id=?",
+                (positive,),
+            ),
+        )
         # The image file stays on disk.
         self.assertTrue((self.root / "a.png").exists())
 
