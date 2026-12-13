@@ -556,7 +556,13 @@ class TestStartupPublishesBeforeMoves(KeptCase):
                 )
             release.set()
             await thread
-            await finishing
+            # The hook starts "Move thumbnails (finishing)" for the stored
+            # cleanup entry and returns it; it ends on its own (as at a real
+            # start). Wait for its end before the next move is planned.
+            finishing_job = await finishing
+            self.assertIsNotNone(finishing_job)
+            await asyncio.wait_for(finishing_job.task, WAIT)
+            self.assertEqual(finishing_job.state, "finished", finishing_job.log)
             self.assertEqual(preview_store.setting().path, str(self.legacy))
             self.assertTrue(preview_store.is_kept())
             _plan, job = await self.move({"mode": "folder", "root": "default"})
