@@ -182,6 +182,16 @@ def _existing_marker(folder):
         return None
 
 
+def _rejected_id(old):
+    """The marker id of the folder setting in force when it was rejected
+    (not trusted), else None: only then is a target's marker read early."""
+    if old.mode != preview_store.FOLDER_MODE or not old.id:
+        return None
+    if preview_store.trusted_folder() is not None:
+        return None
+    return old.id
+
+
 def _same_store_as_rejected(old, target_marker):
     """Whether the allowed target holds the marker of the folder setting in
     force that was rejected (#685 round 4): the same store under another
@@ -395,7 +405,9 @@ class ThumbnailMovePlanMixin:
                 return "location-not-allowed"
             # The rejected setting's own store under another spelling is
             # found by its marker id before anything writes there (review 4).
-            if _same_store_as_rejected(old, _existing_marker(built)):
+            if _rejected_id(old) and _same_store_as_rejected(
+                old, _existing_marker(built)
+            ):
                 return "location-same"
             context = self._thumbnail_location_context()
             code = preview_location.location_problem(

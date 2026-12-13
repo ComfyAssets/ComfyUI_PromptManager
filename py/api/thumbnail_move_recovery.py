@@ -79,7 +79,8 @@ class ThumbnailMoveRecoveryMixin:
                 continue
             if not os.path.isdir(store):
                 continue
-            self._remove_named(store, root, files.MOVE_TEMP.search)
+            if not self._remove_named(store, root, files.MOVE_TEMP.search):
+                complete = False
         for created in reversed(journal.get("created_dirs") or []):
             root = self._journal_store_root(created, folder)
             if root is None or _linked_store(created, root):
@@ -90,21 +91,23 @@ class ThumbnailMoveRecoveryMixin:
                 continue
             if not os.path.isdir(created):
                 continue
-            self._remove_named(
+            if not self._remove_named(
                 created,
                 root,
                 lambda name: files._preview_parts(name) or files.is_temp_name(name),
-            )
+            ):
+                complete = False
             files.remove_empty_folders(created, within=root)
         if journal.get("created_folder") and folder and os.path.isdir(folder):
             root = files.StoreRoot.folder(folder)
             names = set(os.listdir(folder))
             marker = preview_location.marker_path(folder)
-            if names <= {preview_location.MARKER_NAME} and files._confined(
-                marker, root
-            ):
-                _remove(marker)
-                files.remove_empty_folders(folder, within=root)
+            if names <= {preview_location.MARKER_NAME}:
+                if files._confined(marker, root):
+                    _remove(marker)
+                    files.remove_empty_folders(folder, within=root)
+                else:
+                    complete = False  # refused: the journal stays (review 5)
         if not complete:
             self.logger.warning(
                 "An interrupted thumbnail move named folders that are not its "
@@ -129,15 +132,22 @@ class ThumbnailMoveRecoveryMixin:
     @staticmethod
     def _remove_named(top, root, wanted):
         """Remove the files below *top* whose name *wanted* accepts, never
-        through a link and each checked against *root* first."""
+        through a link and each checked against *root* first. False when one
+        was refused (the recovery is then incomplete, review 5)."""
+        complete = True
         for current, dirs, names in preview_location.walk_no_follow(top):
             dirs[:] = [
                 d for d in dirs if not preview_location.is_link_like(Path(current) / d)
             ]
             for name in names:
                 path = Path(current) / name
-                if wanted(name) and files._confined(path, root):
+                if not wanted(name):
+                    continue
+                if files._confined(path, root):
                     files.remove_file(path)
+                else:
+                    complete = False
+        return complete
 
     def _cleanup_reachable(self, entry):
         folder = entry.get("folder")

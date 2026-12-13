@@ -251,7 +251,7 @@ class TestRecoveryNeverWalksThroughALink(MoveCase):
     """Item 3: a store or created folder a journal names that is a link is
     refused before isdir or a walk; the recovery stays incomplete."""
 
-    def recover(self, target, entry, *watched):
+    def recover(self, target, entry, *watched, link=None):
         self.journal.parent.mkdir(parents=True, exist_ok=True)
         self.journal.write_text(
             json.dumps(
@@ -265,7 +265,7 @@ class TestRecoveryNeverWalksThroughALink(MoveCase):
             encoding="utf-8",
         )
         self.api._move_recovered = False
-        with FollowSpy(entry, *watched) as spy:
+        with FollowSpy(link or entry, *watched) as spy:
             with self.assertLogs(self.api.logger, "WARNING") as logs:
                 self.api.recover_thumbnail_move()
         self.assertEqual(spy.following(), [])
@@ -321,6 +321,56 @@ class TestRecoveryNeverWalksThroughALink(MoveCase):
             elsewhere,
         )
         self.assertTrue((elsewhere / "a.pm-move-0123abcd.tmp").is_file())
+
+    @needs_symlinks
+    def test_a_refused_entry_below_a_valid_store_keeps_the_journal(self):
+        # Review 5: a linked temp below a real key is refused, and the
+        # recovery is incomplete (the journal stays).
+        self.folder.mkdir()
+        pl.init_folder(str(self.folder), created_by_pm=True)
+        key = self.folder / "output-0123abcd"
+        key.mkdir()
+        outside = Path(self.tmpdir) / "outside.bin"
+        outside.write_bytes(b"theirs")
+        temp = key / "a.pm-move-0123abcd.tmp"
+        temp.symlink_to(outside)
+        self.recover(
+            {"mode": "folder", "path": str(self.folder)}, key, outside, link=temp
+        )
+        self.assertTrue(os.path.lexists(temp))
+        self.assertEqual(outside.read_bytes(), b"theirs")
+
+    def test_a_refused_marker_keeps_the_journal(self):
+        from py.api import thumbnail_move_files as files
+
+        self.folder.mkdir()
+        pl.init_folder(str(self.folder), created_by_pm=True)
+        marker = self.folder / pl.MARKER_NAME
+        self.journal.parent.mkdir(parents=True, exist_ok=True)
+        self.journal.write_text(
+            json.dumps(
+                {
+                    "state": "copying",
+                    "to": {"mode": "folder", "path": str(self.folder)},
+                    "stores": [],
+                    "created_dirs": [],
+                    "created_folder": True,
+                }
+            ),
+            encoding="utf-8",
+        )
+        self.api._move_recovered = False
+        real = files._confined
+        with patch.object(
+            files,
+            "_confined",
+            lambda path, root: False if Path(path) == marker else real(path, root),
+        ):
+            with self.assertLogs(self.api.logger, "WARNING") as logs:
+                self.api.recover_thumbnail_move()
+        self.assertTrue(any("incomplete" in line for line in logs.output))
+        self.assertTrue(self.journal.exists())
+        self.assertTrue(marker.exists())
 
     def test_a_confinement_failure_keeps_the_journal(self):
         from py.api import thumbnail_move_files as files
@@ -646,7 +696,11 @@ class EntrySpy:
                 self._inner = inner
 
             def __iter__(self):
-                return (Entry(e) for e in self._inner)
+                return self
+
+            def __next__(self):
+                # os.walk calls next() directly (review 5).
+                return Entry(next(self._inner))
 
             def __enter__(self):
                 return self
@@ -663,6 +717,45 @@ class EntrySpy:
 
     def __exit__(self, *exc):
         self._patch.stop()
+
+
+class TestAFailedMoveSaysWhatItKept(MoveCase):
+    """Review 5: a link refusal after an earlier copy replaced a preview in
+    the new location keeps the setting and the old location; the replaced
+    copy in the new location is not restored, and the message says so."""
+
+    @needs_symlinks
+    async def test_an_earlier_overwrite_then_a_link_refusal(self):
+        from py.api import thumbnail_move_files as files
+
+        status, plan = await self.plan(self.at(self.folder))
+        self.assertEqual(status, 200, plan)
+        self.folder.mkdir()
+        pl.init_folder(str(self.folder), created_by_pm=True)
+        key = self.folder / plan["sources"][0]["key"]
+        order = [
+            item[0] for item in files.scan_store(self.old_store, self.output_dir).copy
+        ]
+        first, second = key.joinpath(*order[0]), key.joinpath(*order[1])
+        first.parent.mkdir(parents=True, exist_ok=True)
+        first.write_bytes(b"an earlier copy")
+        second.parent.mkdir(parents=True, exist_ok=True)
+        scratch = Path(self.tmpdir) / "scratch.webp"
+        scratch.write_bytes(b"theirs")
+        second.symlink_to(scratch)
+        with patch.object(type(self.api), "_move_workers", lambda _self: 1):
+            _plan, job = await self.move(self.at(self.folder))
+        self.assertEqual(job.state, "failed", job.log)
+        line = job.summary().get("status_line") or ""
+        self.assertIn("The thumbnail setting and the old thumbnails were kept", line)
+        self.assertNotIn("nothing changed", line)
+        self.assertEqual(preview_store.setting().mode, "source")
+        for item in order:
+            self.assertTrue(self.old_store.joinpath(*item).is_file())
+        # The real behaviour: the copy that replaced the earlier preview is
+        # rolled back, and the earlier preview is not restored.
+        self.assertFalse(first.exists())
+        self.assertEqual(scratch.read_bytes(), b"theirs")
 
 
 class TestOneWalkerNeverFollows(MoveCase):
@@ -744,6 +837,22 @@ class TestTheRootCheckKeepsItsReason(MoveCase):
             self.assertFalse(preview_store.refresh())
         self.assertEqual(preview_store.setting().problem, "not-allowed")
         self.assertEqual(spy.calls, [])
+
+
+class TestTheMarkerIsReadOnlyForARejectedId(MoveCase):
+    """Review 5: the plan reads an existing target's marker early only when
+    a rejected folder setting has an id to compare."""
+
+    async def test_no_early_marker_read_without_a_rejected_setting(self):
+        from py.api import thumbnail_move_plan as move_plan
+
+        self.folder.mkdir()
+        pl.init_folder(str(self.folder), created_by_pm=True)
+        with patch.object(
+            move_plan, "_existing_marker", side_effect=AssertionError("read")
+        ):
+            status, body = await self.plan(self.at(self.folder))
+        self.assertEqual(status, 200, body)
 
 
 if __name__ == "__main__":

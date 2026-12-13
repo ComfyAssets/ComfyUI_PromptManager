@@ -198,8 +198,9 @@ class ThumbnailMoveMixin:
                 self._end_move(
                     job,
                     "failed",
-                    "A folder or file in the new location is a link; nothing "
-                    "changed. Remove the link or choose another folder.",
+                    "A folder or file in the new location is a link. The "
+                    "thumbnail setting and the old thumbnails were kept. "
+                    "Remove the link or choose another folder.",
                 )
                 return
             except files.FolderGone as error:
