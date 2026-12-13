@@ -574,5 +574,106 @@ class TestALinkBelowTheKeyFailsTheWholeMove(MoveCase):
         await self.assert_move_fails(make_link)
 
 
+class EntrySpy:
+    """Wraps ``os.scandir`` so every DirEntry call that follows a link (an
+    ``is_dir``/``is_file``/``stat`` with following on an entry that is a
+    link) is recorded (review 4 blocker 2: PathSpy misses DirEntry calls)."""
+
+    def __init__(self):
+        self.following = []
+        self._patch = None
+
+    def __enter__(self):
+        real = os.scandir
+        spy = self
+
+        class Entry:
+            def __init__(self, entry):
+                self._entry = entry
+                self.name, self.path = entry.name, entry.path
+
+            def _check(self, call, follow):
+                if follow and self._entry.is_symlink():
+                    spy.following.append((call, self.path))
+
+            def is_dir(self, *, follow_symlinks=True):
+                self._check("is_dir", follow_symlinks)
+                return self._entry.is_dir(follow_symlinks=follow_symlinks)
+
+            def is_file(self, *, follow_symlinks=True):
+                self._check("is_file", follow_symlinks)
+                return self._entry.is_file(follow_symlinks=follow_symlinks)
+
+            def stat(self, *, follow_symlinks=True):
+                self._check("stat", follow_symlinks)
+                return self._entry.stat(follow_symlinks=follow_symlinks)
+
+            def __getattr__(self, name):
+                return getattr(self._entry, name)
+
+        class Iterator:
+            def __init__(self, inner):
+                self._inner = inner
+
+            def __iter__(self):
+                return (Entry(e) for e in self._inner)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                self._inner.close()
+
+            def close(self):
+                self._inner.close()
+
+        self._patch = patch.object(os, "scandir", lambda p=".": Iterator(real(p)))
+        self._patch.start()
+        return self
+
+    def __exit__(self, *exc):
+        self._patch.stop()
+
+
+class TestOneWalkerNeverFollows(MoveCase):
+    """Review 4 blocker 2: prune, cleanup, recovery and empty-folder removal
+    classify each entry without following before any descent."""
+
+    @needs_symlinks
+    def test_no_walker_follows_a_nested_link(self):
+        from py.api import thumbnail_move_files as files
+        from py.api.thumbnail_prune import ThumbnailPruneMixin
+
+        self.folder.mkdir()
+        pl.init_folder(str(self.folder), created_by_pm=True)
+        key = self.folder / "output-0123abcd"
+        make_png(key / "a_thumb.webp", size=(4, 4))
+        elsewhere = Path(self.tmpdir) / "elsewhere"
+        make_png(elsewhere / "x_thumb.webp", size=(4, 4))
+        link_dir(self, key / "sub", elsewhere)
+        root = files.StoreRoot.folder(str(self.folder))
+        with EntrySpy() as spy:
+            ThumbnailPruneMixin._prune_store(key)
+            make_png(key / "a_thumb.webp", size=(4, 4))
+            self.api._remove_store(key, str(self.folder), job=None)
+            make_png(key / "a_thumb.webp", size=(4, 4))
+            self.api._remove_named(key, root, lambda name: True)
+            files.remove_empty_folders(key, within=root)
+        self.assertEqual(spy.following, [])
+        self.assertTrue((elsewhere / "x_thumb.webp").is_file())
+
+    @needs_symlinks
+    def test_the_gallery_lookup_never_enters_a_linked_subfolder(self):
+        from py.api import thumbnail_move_files as files
+
+        elsewhere = Path(self.tmpdir) / "elsewhere"
+        make_png(elsewhere / "c.png", size=(4, 4))
+        link_dir(self, self.output_dir / "linked", elsewhere)
+        with PathSpy(elsewhere, self.output_dir / "linked") as spy:
+            found = files._has_original(self.output_dir, ("linked",), "c", ".webp")
+        self.assertFalse(found)
+        self.assertEqual([c for c in spy.calls if c[0] != "os.lstat"], [])
+
+
 if __name__ == "__main__":
     unittest.main()

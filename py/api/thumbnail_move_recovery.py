@@ -120,7 +120,7 @@ class ThumbnailMoveRecoveryMixin:
     def _remove_named(top, root, wanted):
         """Remove the files below *top* whose name *wanted* accepts, never
         through a link and each checked against *root* first."""
-        for current, dirs, names in os.walk(top):
+        for current, dirs, names in preview_location.walk_no_follow(top):
             dirs[:] = [
                 d for d in dirs if not preview_location.is_link_like(Path(current) / d)
             ]

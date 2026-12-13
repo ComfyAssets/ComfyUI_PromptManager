@@ -154,7 +154,7 @@ class ThumbnailPruneMixin:
             return 0, 0
         if preview_location.is_link_like(store) or not store.is_dir():
             return 0, 0
-        for current, dirs, names in os.walk(store):
+        for current, dirs, names in preview_location.walk_no_follow(store):
             dirs[:] = [
                 d for d in dirs if not preview_location.is_link_like(Path(current) / d)
             ]

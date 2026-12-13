@@ -379,6 +379,51 @@ def walk_down(base, path):
     return current, None
 
 
+def _entry_linked(entry):
+    """A DirEntry that is a link, a junction or a reparse point, told
+    without following it (its own lstat data only)."""
+    if entry.is_symlink():
+        return True
+    is_junction = getattr(entry, "is_junction", None)
+    if is_junction is not None and is_junction():
+        return True
+    if os.name == "nt":
+        info = entry.stat(follow_symlinks=False)
+        return bool(
+            getattr(info, "st_file_attributes", 0) & FILE_ATTRIBUTE_REPARSE_POINT
+        )
+    return False
+
+
+def walk_no_follow(top):
+    """``os.walk(top)`` (top down) that never follows a link (#685 review
+    4): each entry is classified without following before anything else
+    asks about it, and only real folders are descended into. A link, a
+    junction or a reparse point is listed with the files (the callers'
+    own link checks skip it); an entry that cannot be checked is left out.
+    Callers may prune *dirs* in place, as with ``os.walk``."""
+    pending = [str(top)]
+    while pending:
+        folder = pending.pop()
+        dirs, files = [], []
+        try:
+            with os.scandir(folder) as entries:
+                for entry in entries:
+                    try:
+                        if _entry_linked(entry):
+                            files.append(entry.name)
+                        elif entry.is_dir(follow_symlinks=False):
+                            dirs.append(entry.name)
+                        else:
+                            files.append(entry.name)
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+        yield folder, dirs, files
+        pending.extend(os.path.join(folder, name) for name in reversed(dirs))
+
+
 def first_link(base, path):
     """The first link (or uncheckable component) below *base* on the way
     to *path*, else None; see :func:`walk_down`."""

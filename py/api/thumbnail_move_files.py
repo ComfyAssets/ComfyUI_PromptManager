@@ -79,6 +79,9 @@ def _has_original(root, rel_dir, base, extension):
     """Whether a media file in ``<root>/<rel_dir>`` owns this preview."""
     folder = Path(root).joinpath(*rel_dir)
     try:
+        # Never through a linked gallery subfolder (#685 review 4).
+        if rel_dir and preview_location.first_link(root, folder) is not None:
+            return False
         with os.scandir(folder) as entries:
             for entry in entries:
                 stem, source_ext = os.path.splitext(entry.name)
@@ -489,7 +492,7 @@ def remove_empty_folders(top, *, within, keep_top=False):
     # Top-down, pruning every link, junction or reparse point, then bottom-up:
     # never into a folder outside *top* (Windows junctions included).
     folders = []
-    for folder, dirs, _files in os.walk(top):
+    for folder, dirs, _files in preview_location.walk_no_follow(top):
         folder = Path(folder)
         dirs[:] = [d for d in dirs if not preview_location.is_link_like(folder / d)]
         folders.append(folder)
