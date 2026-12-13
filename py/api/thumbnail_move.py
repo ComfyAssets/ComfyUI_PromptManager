@@ -192,6 +192,16 @@ class ThumbnailMoveMixin:
                 )
             except exit_signal.ExitRequested:
                 return  # exiting: the next start undoes the copies (journal)
+            except files.LinkedDestination as error:
+                self.logger.warning(f"Move thumbnails stopped: {error}")
+                await self._run_in_executor(self._move_rollback, plan, state)
+                self._end_move(
+                    job,
+                    "failed",
+                    "A folder or file in the new location is a link; nothing "
+                    "changed. Remove the link or choose another folder.",
+                )
+                return
             except files.FolderGone as error:
                 self.logger.warning(f"Move thumbnails stopped: {error}")
                 await self._run_in_executor(self._move_rollback, plan, state)
@@ -353,8 +363,9 @@ class ThumbnailMoveMixin:
         destination = Path(source.new_store).joinpath(*relative)
         within = _store_within(source)
         try:
-            # Before anything below the store is looked up (round 4).
-            files.refuse_links(source.new_store, relative[:-1])
+            # Before anything below the store is looked up: a link there
+            # fails the whole move (round 4, review 4).
+            files.refuse_linked_destination(source.new_store, destination)
             if not os.path.isdir(destination.parent):
                 base = Path(source.new_store)
                 if not base.is_dir():

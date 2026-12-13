@@ -529,5 +529,50 @@ class TestTheCompletionLogGivesNoRemovalAdvice(LegacyCase):
         self.assertNotIn("remove the folder", text)
 
 
+class TestALinkBelowTheKeyFailsTheWholeMove(MoveCase):
+    """Review 4 blocker 1: a link in a destination subfolder or at the
+    destination leaf fails the move: rolled back, the setting kept and every
+    old preview kept."""
+
+    async def assert_move_fails(self, make_link):
+        status, plan = await self.plan(self.at(self.folder))
+        self.assertEqual(status, 200, plan)
+        self.folder.mkdir()
+        pl.init_folder(str(self.folder), created_by_pm=True)
+        key = self.folder / plan["sources"][0]["key"]
+        key.mkdir()
+        link, target = make_link(key)
+        before = sorted(p.name for p in target.parent.rglob("*"))
+        with FollowSpy(link, target) as spy:
+            _plan, job = await self.move(self.at(self.folder))
+        self.assertEqual(job.state, "failed", job.log)
+        self.assertEqual(preview_store.setting().mode, "source")
+        self.assertTrue((self.old_store / "a_thumb.webp").is_file())
+        self.assertTrue((self.old_store / "sub" / "b_thumb.webp").is_file())
+        self.assertEqual(sorted(p.name for p in target.parent.rglob("*")), before)
+        self.assertEqual(spy.following(), [])
+
+    @needs_symlinks
+    async def test_a_linked_subfolder(self):
+        def make_link(key):
+            scratch = Path(self.tmpdir) / "scratch" / "dir"
+            scratch.mkdir(parents=True)
+            link_dir(self, key / "sub", scratch)
+            return key / "sub", scratch
+
+        await self.assert_move_fails(make_link)
+
+    @needs_symlinks
+    async def test_a_linked_destination_leaf(self):
+        def make_link(key):
+            scratch = Path(self.tmpdir) / "scratch" / "file.webp"
+            scratch.parent.mkdir()
+            scratch.write_bytes(b"theirs")
+            (key / "a_thumb.webp").symlink_to(scratch)
+            return key / "a_thumb.webp", scratch
+
+        await self.assert_move_fails(make_link)
+
+
 if __name__ == "__main__":
     unittest.main()

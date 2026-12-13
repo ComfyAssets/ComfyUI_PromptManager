@@ -199,6 +199,24 @@ class FolderGone(Exception):
     """The destination cannot take writes any more (abort the move)."""
 
 
+class LinkedDestination(Exception):
+    """A link below the new store, in a subfolder or at a preview's own
+    name: the whole move fails and is rolled back (#685 review 4)."""
+
+
+def refuse_linked_destination(store, destination):
+    """Raise LinkedDestination when *store*, or anything from it down to
+    *destination* (the preview itself included), is a link, looked at top
+    down with lstat only."""
+    try:
+        if preview_location.is_link_like(store):
+            raise LinkedDestination("a link in the destination")
+    except OSError as error:
+        raise LinkedDestination("a link in the destination") from error
+    if preview_location.first_link(store, destination) is not None:
+        raise LinkedDestination("a link in the destination")
+
+
 @dataclass(frozen=True)
 class StoreRoot:
     """Where the move may write, copy or remove previews (#685), named by
@@ -278,7 +296,7 @@ def _make_folders(base, relative_dir, created, *, within):
                 "Its folder could not be made; made again on view"
             ) from error
         if preview_location.is_link_like(current):
-            raise CopyFailed("a link in the destination")
+            raise LinkedDestination("a link in the destination")
 
 
 def refuse_links(base, relative_dir):
@@ -289,7 +307,7 @@ def refuse_links(base, relative_dir):
         if part is not None:
             current = current / part
         if preview_location.is_link_like(current):
-            raise CopyFailed("a link in the destination")
+            raise LinkedDestination("a link in the destination")
 
 
 def _require_regular(source, base=None):

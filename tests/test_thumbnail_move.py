@@ -490,10 +490,16 @@ class TestReviewFindings(MoveCase):
             (self.old_store / "sub").symlink_to(outside, target_is_directory=True)
         except OSError:
             self.skipTest("symlinks not permitted")
+        there = preview_store.setting().path
         _plan, job = await self.move({"mode": "source"})
         self.assertEqual((outside / "b_thumb.webp").read_bytes(), b"not ours")
-        self.assertEqual(job.counters["errors"], 1, job.log)
-        self.assertTrue((self.old_store / "a_thumb.webp").is_file())
+        # #685 review 4: a link below the destination fails the whole move;
+        # the setting and every preview in the folder stay.
+        self.assertEqual(job.state, "failed", job.log)
+        self.assertEqual(preview_store.setting().path, there)
+        key = next(p for p in self.folder.iterdir() if p.is_dir())
+        self.assertTrue((key / "a_thumb.webp").is_file())
+        self.assertTrue((key / "sub" / "b_thumb.webp").is_file())
 
     @unittest.skipUnless(os.name == "nt", "junctions are Windows only")
     def test_empty_folder_removal_never_walks_through_a_junction(self):
