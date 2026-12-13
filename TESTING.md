@@ -6085,8 +6085,29 @@ writer and remover asks `py/api/preview_store.py`; `tests/test_preview_store.py`
 anywhere else. The setting is `thumbnails.location` in config.json, and only the Move thumbnails job writes it: POST
 `/settings` answers 409 `location-needs-move`.
 
+- **Allowed folders (#685).** A request never names the folder. The plan takes `{mode: "source"}`, `{mode:
+  "folder", root: "default"}` or `{mode: "folder", root: "<root id>", name: "<name>"}`; the roots are the folders
+  listed in `PROMPT_MANAGER_THUMBNAIL_ROOTS` (`py/api/thumbnail_roots.py`, read once, each an existing real folder
+  that is not a link or a network path, with an id that is a short hash of its resolved path). The server builds the
+  path, and `preview_location.allowed_folder` is the one rule: the default folder, or one folder directly inside a
+  root, checked by text first and then resolved with `realpath` (`commonpath` and the same parent and name, so a
+  link in place of the folder is refused). A `path`, an unknown root id or a bad name answers 400
+  `location-not-allowed` before any filesystem call, with the same body whatever is at that path; the detailed codes
+  and `exists` come back only for an allowed folder. The move's start checks the folder again (a link swapped in
+  after the review fails). The marker writers, the write probe and the move's file helpers (`copy_one`,
+  `_make_folders`, `_unlink`, `remove_empty_folders`, given the folder they must stay `within`) refuse a folder
+  that is not allowed and any path that resolves outside it. Network paths (a drive part starting with two
+  separators either way, or `\\?\UNC\`) are refused from their text on every OS: in requests, roots and
+  config.json. The plan, move and prune start, Recreate and Use this folder need a same-origin JSON request (403
+  `not-same-origin`, 415 `unsupported-media-type`), as "Show in folder" does. A configured folder that is not
+  allowed (config.json was written by a move any caller could steer) is `not-allowed` at startup: unavailable,
+  originals shown, nothing read, written or removed there, Recreate and Use this folder refused; moving away
+  leaves it untouched and names it in the job's log. Tests: `tests/test_thumbnail_confinement.py`; other tests
+  list their temp folders with `tests/thumbnail_roots_fixture.py`.
 - **Keys and marker.** A key is a slug plus a hash of the source's identity. The folder's
-  `.promptmanager-thumbnails.json` stores each key with its identity and install. Only a single `<slug>-<hex>` name
+  `.promptmanager-thumbnails.json` stores each key with `path_hash`, `identity_hash` and `dev_ino_hash` (sha256 of
+  what `find_key` compares) and its install, never a host path or file id (#685); an older entry with plain values
+  still matches and is written hashed on the next marker write. Only a single `<slug>-<hex>` name
   is ever joined onto the folder, and anything else in a marker is dropped. Every write and delete passes
   `preview_store.may_write`: below a key folder, with no link, junction or reparse point on the way
   (`tests/test_preview_store_folder.py`, including tampered markers).
@@ -6117,11 +6138,17 @@ anywhere else. The setting is `thumbnails.location` in config.json, and only the
 - **Remove thumbnails of removed sources** (`scope.mode` `prune`). It is offered in Thumbnail maintenance only in
   folder mode, and it touches only this install's keys.
 - **Page tests.** `tests/browser/workspace-thumbnail-location.spec.mjs` covers the row, both moves, the in-place
-  refusal, the confirmation, the notice with Recreate and with Use this folder. The hooks are `tests/browser/thumbnail_location_fixture.py`.
+  refusal of a folder name, the hint with no root listed, the confirmation, the notice with Recreate and with Use
+  this folder. The hooks are `tests/browser/thumbnail_location_fixture.py` (the server's root is the one listed
+  root).
 
 Beyond the concept, against the approved static mock `docs/egm/post-3.4.1/320-mock`:
 
 - D196: the Thumbnail location row in System › Sources & scans, after Thumbnail generation.
+  - Since #685 the mock's free "Folder path" field is a "Location" select (the default folder, then each listed root
+    by path) and, for a listed root, a "Folder name" field. With no root listed, a hint names
+    `PROMPT_MANAGER_THUMBNAIL_ROOTS`. A recorded difference from the mock: a typed path would let a request choose
+    the folder.
   - The status line is "Now: inside each source." or "Now: one folder, <path>.". It does not show the mock's
     "(3 sources, 8,512 thumbnails)" counts, because counting means walking every preview on each view. It says
     "Using the default folder next to your library." and names old copies that wait to be removed.
@@ -6138,6 +6165,8 @@ Beyond the concept, against the approved static mock `docs/egm/post-3.4.1/320-mo
 - D199: the unavailable notice on Overview and Sources & scans.
   - Recreate folder appears for a missing folder, after a confirmation.
   - Use this folder appears for another folder's marker.
+  - A folder that is not allowed (#685) says so and how to fix it (list its parent and restart, or change the
+    location); a network folder suggests a mapped drive under a listed root.
   - Change location focuses the row; on Overview it opens Sources & scans.
 - D200: Thumbnail maintenance's "Remove thumbnails of removed sources" scope, with the plan line and a grid of
   key folders.

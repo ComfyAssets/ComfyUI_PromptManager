@@ -213,6 +213,18 @@ Download or unload tagging models in System > Auto-tagging.
 
 Set `PROMPT_MANAGER_DATA_DIR` to an absolute folder to keep the library somewhere else. `config.json` can hold your CivitAI key, so treat it as private.
 
+### Keeping thumbnails in another folder
+
+System > Sources & scans > Thumbnail location keeps thumbnails inside each source, or in one folder. The one folder is either the default folder next to your library, or a folder you name inside a folder you have allowed. To allow folders, list them in `PROMPT_MANAGER_THUMBNAIL_ROOTS` before starting ComfyUI, separated by `;` on Windows and `:` on Linux and macOS:
+
+```
+PROMPT_MANAGER_THUMBNAIL_ROOTS=D:\Fast;E:\Cache
+```
+
+Each listed folder must already exist on a local or mapped drive. Network paths such as `\\server\share` are refused. The Location list then offers each of these folders, and you type the name of the folder Prompt Manager makes inside it.
+
+If you moved thumbnails to a folder of your own before this version, that folder is no longer used until you list the folder that holds it in `PROMPT_MANAGER_THUMBNAIL_ROOTS` and restart. Until then, System says so and images show their originals. You can also move the thumbnails to the default folder or back inside each source; the old folder is left as it is, and thumbnails are made again.
+
 ## Upgrading from an earlier version
 
 - **Python 3.12 or newer is now required.**

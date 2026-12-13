@@ -4,6 +4,10 @@ What changed in each release of ComfyUI Prompt Manager, newest first. Full notes
 
 Thank you to everyone whose pull requests are part of these releases. They are named beside their changes and listed under [Contributors](#contributors).
 
+## Unreleased
+
+- **🔒 Thumbnail folder**: the folder that holds thumbnails is now the default folder or a folder you name inside a folder listed in `PROMPT_MANAGER_THUMBNAIL_ROOTS`; the page no longer takes a free folder path. Network paths are refused, the folder's marker file no longer records your folder paths, and the routes that move thumbnails accept only requests from the Prompt Manager page. A folder of your own chosen before this version shows originals until you list the folder that holds it and restart, or move the thumbnails to the default folder ([#685](https://github.com/ComfyAssets/ComfyUI_PromptManager/issues/685))
+
 ## v3.8.0 (Old pages removed, Tag cleanup, AVIF)
 
 - **🧹 Tag cleanup**: System › Maintenance finds tags that are whole comma lists and tags used nowhere. You review them and remove only what you tick; a safety backup is always taken first. Later cleanups will be added to the same place ([#618](https://github.com/ComfyAssets/ComfyUI_PromptManager/issues/618))
