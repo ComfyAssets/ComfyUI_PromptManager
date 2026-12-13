@@ -4,7 +4,8 @@ import { seedConcept } from './concept-inventory.mjs';
 
 // #320 Thumbnail location (D196–D201, the approved 320 mock) on the concept-shaped real fixture: the row in System ›
 // Sources & scans reviews and runs Move thumbnails both ways, the review refuses a folder in place, and an unplugged
-// thumbnail folder shows the notice whose Recreate folder brings it back. The hooks are thumbnail_location_fixture.py's.
+// thumbnail folder shows the notice whose Recreate folder brings it back. Since #685 the row offers the default folder
+// or a folder name under a listed root, never a path. The hooks are thumbnail_location_fixture.py's.
 const workspace = '/prompt_manager/workspace';
 const NOTICE_KEY = 'pm_update_notice_dismissed';
 
@@ -56,11 +57,14 @@ test('the row moves thumbnails into one folder and back', async ({ page, request
     await expect(row.getByRole('radio', { name: /Inside each source/ })).toBeChecked();
     await expect(row.locator('#location-status')).toHaveText('Now: inside each source.');
     await expect(row.getByRole('button', { name: 'Review move…' })).toHaveAttribute('aria-disabled', 'true');
-    await expect(row.locator('#location-path')).toBeDisabled();
+    await expect(row.getByLabel('Location', { exact: true })).toBeDisabled();
 
     await row.getByRole('radio', { name: /One folder/ }).check();
-    await expect(row.locator('#location-path')).toBeEnabled();
-    await expect(row.locator('#location-path')).toHaveValue(/default-thumbs$/);
+    await expect(row.getByLabel('Location', { exact: true })).toBeEnabled();
+    await expect(row.getByLabel('Location', { exact: true })).toHaveValue('default');
+    await expect(row.getByLabel('Location', { exact: true }).locator('option:checked')).toHaveText(/^Default folder, .*data[\\/]thumbnails$/);
+    await expect(row.getByLabel('Folder name')).toBeHidden();
+    await expect(row.locator('#location-roots-hint')).toBeHidden();
     await expect(row.locator('#location-status')).toHaveText(/^Now: inside each source\. The suggested folder is next to your library/);
     await expect(row.getByRole('button', { name: 'Review move…' })).toHaveAttribute('aria-disabled', 'false');
     await moveFromRow(page);
@@ -77,7 +81,7 @@ test('the row moves thumbnails into one folder and back', async ({ page, request
     await served;
 
     await openSources(page);
-    await expect(block(page).locator('#location-status')).toHaveText(/^Now: one folder, .*default-thumbs\. Using the default folder/);
+    await expect(block(page).locator('#location-status')).toHaveText(/^Now: one folder, .*data[\\/]thumbnails\. Using the default folder/);
     await block(page).getByRole('radio', { name: /Inside each source/ }).check();
     await moveFromRow(page);
     const back = await files(request);
@@ -85,19 +89,56 @@ test('the row moves thumbnails into one folder and back', async ({ page, request
     expect(back.folder_exists).toBe(false);
 });
 
-test('a folder the server refuses is explained under the field', async ({ page }) => {
+test('a folder name the server refuses is explained under the fields', async ({ page, request }) => {
+    const { custom_root: root } = await files(request);
     await openSources(page);
     const row = block(page);
     await row.getByRole('radio', { name: /One folder/ }).check();
-    await row.locator('#location-path').fill('thumbnails');
-    await row.getByRole('button', { name: 'Review move…' }).click();
-    await expect(row.locator('#location-problem')).toHaveText(
-        'Enter a full folder path, such as D:\\Thumbnails or /mnt/fast/thumbnails.');
-    await expect(row.locator('#location-path')).toHaveAttribute('aria-invalid', 'true');
-    await expect(row.locator('#location-path')).toHaveAttribute('aria-describedby', 'location-problem');
-    await expect(dialog(page)).toHaveCount(0);
-    await row.locator('#location-path').fill('/somewhere/else');
+    await row.getByLabel('Location', { exact: true }).selectOption({ label: root });
+    const name = row.getByLabel('Folder name');
+    await expect(name).toBeEnabled();
+    await expect(row.getByRole('button', { name: 'Review move…' })).toHaveAttribute('aria-disabled', 'true');
+    for (const refused of ['CON', '..', 'a/b']) {
+        await name.fill(refused);
+        const planned = page.waitForResponse(response => response.url().endsWith('/images/thumbnails/plan'));
+        await row.getByRole('button', { name: 'Review move…' }).click();
+        expect((await planned).status()).toBe(400);
+        await expect(row.locator('#location-problem')).toHaveText('Choose the default folder or a folder name under one '
+            + 'of the folders listed in PROMPT_MANAGER_THUMBNAIL_ROOTS.');
+        await expect(name).toHaveAttribute('aria-invalid', 'true');
+        await expect(name).toHaveAttribute('aria-describedby', 'location-problem');
+        await expect(name).toBeFocused();
+        await expect(dialog(page)).toHaveCount(0);
+    }
+    await name.fill('thumbs-2');
     await expect(row.locator('#location-problem')).toHaveText('');
+    expect((await files(request)).folder_exists).toBe(false);
+});
+
+test('with no folder listed the row names the variable and offers the default only', async ({ page, request }) => {
+    await expect(await request.post('/__test__/thumbnail-roots', { data: { listed: false } })).toBeOK();
+    await openSources(page);
+    const row = block(page);
+    await expect(row.locator('#location-roots-hint')).toHaveText('To keep thumbnails in another folder, list the folder '
+        + 'that holds it in PROMPT_MANAGER_THUMBNAIL_ROOTS and restart ComfyUI.');
+    await row.getByRole('radio', { name: /One folder/ }).check();
+    await expect(row.getByLabel('Location', { exact: true }).locator('option')).toHaveText([/^Default folder, .*data[\\/]thumbnails$/]);
+    await expect(row.getByLabel('Folder name')).toBeHidden();
+    await expect(row.getByRole('button', { name: 'Review move…' })).toHaveAttribute('aria-disabled', 'false');
+});
+
+test('a custom folder from an earlier version keeps working and can be left (#685 round 7)', async ({ page, request }) => {
+    const set = await request.post('/__test__/thumbnail-location', { data: { mode: 'kept' } });
+    expect((await set.json()).available).toBe(true);
+    await openSources(page);
+    const row = block(page);
+    await expect(page.locator('#unavailable-notice')).toHaveCount(0);
+    await expect(row.locator('#location-status')).toHaveText(/^Now: one folder, .*thumbs\. It is outside the allowed folders and keeps working\. To choose it again after moving away, list the folder that holds it in PROMPT_MANAGER_THUMBNAIL_ROOTS and restart ComfyUI\.$/);
+    await row.getByRole('radio', { name: /Inside each source/ }).check();
+    const planned = page.waitForResponse(response => response.url().endsWith('/thumbnails/plan'));
+    await row.getByRole('button', { name: 'Review move…' }).click();
+    expect((await planned).status()).toBe(200);
+    await expect(dialog(page)).toContainText('Nothing. The old folder is not an allowed folder, so it is left in place as it is.');
 });
 
 test('an unplugged folder shows the notice and Recreate folder brings it back', async ({ page, request }) => {
@@ -119,11 +160,12 @@ test('an unplugged folder shows the notice and Recreate folder brings it back', 
 });
 
 test('a folder of your own needs the confirmation before it moves', async ({ page, request }) => {
-    const custom = (await files(request)).custom_path;
+    const { custom_path: custom, custom_root: root, custom_name: name } = await files(request);
     await openSources(page);
     const row = block(page);
     await row.getByRole('radio', { name: /One folder/ }).check();
-    await row.locator('#location-path').fill(custom);
+    await row.getByLabel('Location', { exact: true }).selectOption({ label: root });
+    await row.getByLabel('Folder name').fill(name);
     await row.getByRole('button', { name: 'Review move…' }).click();
     const review = dialog(page);
     await expect(review.locator('dt')).toContainText(['From', 'To', 'Thumbnails', 'Free space', 'Removed after the move']);
@@ -160,7 +202,7 @@ test('Overview shows the notice and Change location opens the row', async ({ pag
     const sourcesNotice = page.locator('#unavailable-notice');
     await sourcesNotice.getByRole('button', { name: 'Change location' }).click();
     await expect(block(page).getByRole('radio', { name: /One folder/ })).toBeChecked();
-    await expect(block(page).locator('#location-path')).toBeFocused();
+    await expect(block(page).getByLabel('Location', { exact: true })).toBeFocused();
 });
 
 test('Overview’s Use this folder takes the folder and the notice goes', async ({ page, request }) => {

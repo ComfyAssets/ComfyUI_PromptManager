@@ -6085,8 +6085,102 @@ writer and remover asks `py/api/preview_store.py`; `tests/test_preview_store.py`
 anywhere else. The setting is `thumbnails.location` in config.json, and only the Move thumbnails job writes it: POST
 `/settings` answers 409 `location-needs-move`.
 
+- **Allowed folders (#685).** A request never names the folder. The plan takes `{mode: "source"}`, `{mode:
+  "folder", root: "default"}` or `{mode: "folder", root: "<root id>", name: "<name>"}`; the roots are the folders
+  listed in `PROMPT_MANAGER_THUMBNAIL_ROOTS` (`py/api/thumbnail_roots.py`, read once, each an existing real folder
+  that is not a link or a network path, with an id that is a short hash of its resolved path). The server builds the
+  path, and `preview_location.allowed_folder` is the one rule: the default folder, or one folder directly inside a
+  root, checked by text first and then resolved with `realpath` (`commonpath` and the same parent and name, so a
+  link in place of the folder is refused). The folder is built and stored from the root as listed (a root listed through a
+  linked parent keeps its spelling), and the folder must resolve inside the resolved root. A `path`, an unknown root id or a bad name answers 400
+  `location-not-allowed` before any filesystem call, with the same body whatever is at that path; the detailed codes
+  and `exists` come back only for an allowed folder. The move's start checks the folder again (a link swapped in
+  after the review fails). The marker writers, the write probe and the move's file helpers (`copy_one`,
+  `_make_folders`, `_unlink`, `remove_empty_folders`, given the folder they must stay `within`) refuse a folder
+  that is not allowed and any path that resolves outside it. Network paths (a drive part starting with two
+  separators either way, or `\\?\UNC\`) are refused from their text on every OS: in requests, roots and
+  config.json. The plan, move and prune start, Recreate and Use this folder need a same-origin JSON request (403
+  `not-same-origin`, 415 `unsupported-media-type`), as "Show in folder" does. A configured folder whose text
+  the form rules refuse (network, device and relative spellings, names Windows cannot hold) is `not-allowed`
+  from its text, with no filesystem call; a spelling on a mapped drive is refused from its drive type before
+  the folder is looked at. A local spelling that resolves to a network share or a mapped drive is `not-allowed`
+  too, but only after it was resolved: the original spelling is `lstat`ed and resolved, and nothing guarantees
+  that no network contact happens through a redirected parent. A folder that is a link is `not-allowed` as well.
+  Any of these is unavailable, originals shown, nothing read, written or removed there, Recreate and
+  Use this folder refused; moving away leaves it untouched, names it in the job's log and reports "the old folder
+  was left in place". Tests: `tests/test_thumbnail_confinement.py` and `tests/test_thumbnail_rejected_folder.py`
+  (their rejected folder is a mocked mapped drive, `on_mapped_drive`); other tests list their temp folders with
+  `tests/thumbnail_roots_fixture.py` and send the page's Origin with `same_origin`.
+
+  The kept folder (#685 round 7, maintainer ruling 2026-12-13): any other local folder in config.json that is not
+  allowed keeps working, because no request can store a path any more. `preview_location.settle_in_force` records
+  the setting in force at its first check (from `preview_store` only, never a request; per `configure` epoch, so
+  a probe check that ends after the setting changed records nothing that counts): an allowed folder stays
+  judged by the rule (one that stops being allowed is not kept), a kept one must keep resolving where it did, or
+  it becomes `not-allowed`. `require_allowed` (`usable_folder`) accepts it for reads and writes, and the startup,
+  recreate and adopt checks for the folder in force; a move's target never (`allowed_folder` only), so a request
+  can neither name it nor return to it once the setting moved away. Moving away copies its thumbnails and removes
+  nothing there (`plan.leaves_old_folder`, "the old folder was left in place"). GET /settings marks it
+  `kept: true`; System adds one line under the row. Recreate folder and Use this folder (review 6) hold the
+  move's admission (`JobRegistry.hold`, kind `thumbnails`, `guarded`) from their first check through
+  publication: a move or another folder action meanwhile is refused `409 busy`, never queued. Their commit takes
+  the setting they checked and, under the config lock, refuses one that is no longer stored
+  (`location-changed`) before changing its id, keeping the stored cleanup list; the stored and checked locations
+  are compared as the parser spells them, so a trailing or repeated separator is the same folder (review 7). The
+  turn ends when the worker has finished, also when the handler is cancelled (a worker cannot be stopped). From
+  the package's import (`use_preview_location`) until the startup thread's `start_preview_location` has put the
+  configured location in force, a move start and both folder actions answer `409 busy` and the startup hook's
+  finishing job waits, so the startup's publication never lands over a move (review 7). Tests:
+  `tests/test_thumbnail_kept_folder.py`.
+
+  Review round 2 (#685):
+  - The rule refuses a folder that is a link, junction or reparse point before following it; checks a listed root
+    again at each use (still a real folder resolving where it did at startup); and anchors the default: it must be
+    `<data folder>/data/thumbnails`, neither it nor `data/` a link, resolving inside the resolved data folder. A
+    missing default is still made. Recreate folder and Use this folder use the same rule.
+  - A folder in use that is not allowed (or not yet checked) is never resolved, stat'ed, listed or read: the move's
+    context carries it as `rejected_path`, compared by text only (a target inside it is `location-inside-current`,
+    one holding it `location-not-empty`, before any root is looked at). Tests count every filesystem call on it
+    with path-specific spies.
+  - The move's file helpers take a `StoreRoot` named by the caller (`folder` for an allowed thumbnail folder,
+    `of_source` for a listed source's own `thumbnails`), never guessed from a folder's name. A journal's stores, a
+    rollback's files and folders and a cleanup's stores are matched to their store root by text before anything is
+    looked at; one that is not is left untouched, and an interrupted move whose journal names such a folder keeps
+    its journal and logs the recovery as incomplete. Marker, probe and copy temporaries are new files
+    (`O_CREAT | O_EXCL`), checked again (folder allowed, no link) just before the rename.
+  - Marker entries are written with exactly `path_hash`, `identity_hash`, `dev_ino_hash` and `install`; any other
+    field of an old or foreign entry is dropped. A key a source already owns (a longer collision key too) is kept.
+  - The import is text only (a network spelling is refused; nothing is resolved); the rule is applied on the startup
+    thread or by the probe, bounded (`allowed_folder_within`), and the folder is unavailable until it passes. The
+    move's start checks the folder again on a worker within `VALIDATION_TIMEOUT` (409 `location-unavailable` past
+    it), then checks the plan's freshness and admission on the loop before the job is committed.
+  - `POST /prompt_manager/jobs/thumbnails` checks same-origin JSON at its entry, before the body is read, for every
+    mode (generate, rebuild, convert, prune, move).
+  - No network shares (maintainer ruling 2026-12-12): a listed root, a thumbnail folder (the one in config.json
+    included) or the default that is spelled as, or resolves to, a network or device path, or is on a remote
+    (mapped) drive on Windows, is refused; a refused root is logged at startup by name. The one decision point is
+    `thumbnail_roots.on_network_share`, tested by `TestNetworkShareRoots`.
+  - Review round 3: the text-only overlap with a rejected folder applies to moves only, so a valid folder (listed
+    child or default) is available after the import and the startup check. Source checks, source settings and Move
+    library compare with an untrusted folder by text (`preview_store.in_thumbnail_folder`). The rule runs again in
+    every probe check, before a prune (and before each file it removes) and before a move reads the old stores; a
+    failure makes the folder `not-allowed`. A linked marker raises `NotAllowed` before it is read (the plan answers
+    `location-not-allowed`, the folder state `invalid`); the lock is looked at with `lstat`; free space and the
+    volume are measured from the nearest real folder, never a linked key folder. Recreate folder and Use this folder
+    apply every startup rule (served, node folder, …) first. A copy removes only a temp it made, and sets times
+    without following links (Windows: `os.utime` has no `follow_symlinks=False`, the temp is checked as a plain
+    file). The drive type is checked before any folder I/O and on the resolved path; root-relative Windows entries
+    are refused; superscript device digits (`COM¹`) are reserved names. Leaving a rejected folder, the plan sends
+    `from.left_in_place` and the review says nothing there is removed. Tests: the round-3 classes of
+    `tests/test_thumbnail_rejected_folder.py`. On Linux and macOS a mounted network filesystem cannot be told apart
+    from a local folder; README and CHANGELOG say so.
+  - The System notice and the startup log say a security update limits where thumbnails may be kept, and give the
+    two ways out (list the parent and restart, or change the location); a network folder can only change.
+
 - **Keys and marker.** A key is a slug plus a hash of the source's identity. The folder's
-  `.promptmanager-thumbnails.json` stores each key with its identity and install. Only a single `<slug>-<hex>` name
+  `.promptmanager-thumbnails.json` stores each key with `path_hash`, `identity_hash` and `dev_ino_hash` (sha256 of
+  what `find_key` compares) and its install, never a host path or file id (#685); an older entry with plain values
+  still matches and is written hashed on the next marker write. Only a single `<slug>-<hex>` name
   is ever joined onto the folder, and anything else in a marker is dropped. Every write and delete passes
   `preview_store.may_write`: below a key folder, with no link, junction or reparse point on the way
   (`tests/test_preview_store_folder.py`, including tampered markers).
@@ -6117,14 +6211,22 @@ anywhere else. The setting is `thumbnails.location` in config.json, and only the
 - **Remove thumbnails of removed sources** (`scope.mode` `prune`). It is offered in Thumbnail maintenance only in
   folder mode, and it touches only this install's keys.
 - **Page tests.** `tests/browser/workspace-thumbnail-location.spec.mjs` covers the row, both moves, the in-place
-  refusal, the confirmation, the notice with Recreate and with Use this folder. The hooks are `tests/browser/thumbnail_location_fixture.py`.
+  refusal of a folder name, the hint with no root listed, the confirmation, the notice with Recreate and with Use
+  this folder. The hooks are `tests/browser/thumbnail_location_fixture.py` (the server's root is the one listed
+  root).
 
 Beyond the concept, against the approved static mock `docs/egm/post-3.4.1/320-mock`:
 
 - D196: the Thumbnail location row in System › Sources & scans, after Thumbnail generation.
+  - Since #685 the mock's free "Folder path" field is a "Location" select (the default folder, then each listed root
+    by path) and, for a listed root, a "Folder name" field. With no root listed, a hint names
+    `PROMPT_MANAGER_THUMBNAIL_ROOTS`. A recorded difference from the mock: a typed path would let a request choose
+    the folder.
   - The status line is "Now: inside each source." or "Now: one folder, <path>.". It does not show the mock's
     "(3 sources, 8,512 thumbnails)" counts, because counting means walking every preview on each view. It says
-    "Using the default folder next to your library." and names old copies that wait to be removed.
+    "Using the default folder next to your library." and names old copies that wait to be removed. For a kept
+    folder (#685 round 7) it adds "It is outside the allowed folders and keeps working. To choose it again after
+    moving away, list the folder that holds it in PROMPT_MANAGER_THUMBNAIL_ROOTS and restart ComfyUI."
 - D197: the Move thumbnails review uses the shared review.
   - A grid value may be a lead sentence with a list (`[lead, items]`).
   - Sources no longer listed appear under "Removed after the move", where the mock has a "Not moved" row
@@ -6138,6 +6240,9 @@ Beyond the concept, against the approved static mock `docs/egm/post-3.4.1/320-mo
 - D199: the unavailable notice on Overview and Sources & scans.
   - Recreate folder appears for a missing folder, after a confirmation.
   - Use this folder appears for another folder's marker.
+  - A folder that is not allowed (#685: a network share, mapped drives included, a link, or not a plain local
+    folder) says so and to change the location. A kept local folder (round 7) shows no notice: the status line
+    says it is outside the allowed folders, keeps working, and how to make it selectable again.
   - Change location focuses the row; on Overview it opens Sources & scans.
 - D200: Thumbnail maintenance's "Remove thumbnails of removed sources" scope, with the plan line and a grid of
   key folders.

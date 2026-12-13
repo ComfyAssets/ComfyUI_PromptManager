@@ -127,15 +127,8 @@ def _holds_thumbnails(path):
     a source there would list Prompt Manager's own previews."""
     from . import preview_store
 
-    try:
-        from ...utils.library_location import _inside_any
-    except ImportError:  # tests import the package top-level
-        from utils.library_location import _inside_any
-
-    setting = preview_store.setting()
-    if setting.mode != preview_store.FOLDER_MODE or not setting.path:
-        return False
-    return _inside_any(path, [setting.path]) or _inside_any(setting.path, [path])
+    # A folder that is not trusted is compared by text only (#685).
+    return preview_store.in_thumbnail_folder(path, either_way=True)
 
 
 def public_spelling(text):

@@ -4,6 +4,25 @@ What changed in each release of ComfyUI Prompt Manager, newest first. Full notes
 
 Thank you to everyone whose pull requests are part of these releases. They are named beside their changes and listed under [Contributors](#contributors).
 
+## Unreleased
+
+### Security
+
+These changes were made at the request of the Comfy Registry security review.
+
+- **🔒 Thumbnail folder**: the folder that holds thumbnails is chosen from allowed locations only: the default folder next to your library, or a folder you name inside a folder listed in the new `PROMPT_MANAGER_THUMBNAIL_ROOTS` setting. System no longer takes a typed folder path ([#685](https://github.com/ComfyAssets/ComfyUI_PromptManager/issues/685))
+- **🌐 Network folders refused**: thumbnails can no longer be kept on a network share: `\\server\share` paths everywhere, and mapped network drives on Windows. On Linux and macOS a mounted network filesystem looks like any local folder and cannot be told apart, so do not list one ([#685](https://github.com/ComfyAssets/ComfyUI_PromptManager/issues/685))
+- **📄 No host paths in the marker**: the thumbnail folder's `.promptmanager-thumbnails.json` no longer records your folder paths or file ids; an older marker is rewritten without them the next time Prompt Manager writes it ([#685](https://github.com/ComfyAssets/ComfyUI_PromptManager/issues/685))
+- **🛡️ Same-origin requests**: the requests that choose or move the thumbnail folder and start thumbnail jobs must be JSON requests whose browser origin is the ComfyUI server itself, the check "Show in folder" already uses. It stops other websites from sending them through your browser; it is not a login ([#685](https://github.com/ComfyAssets/ComfyUI_PromptManager/issues/685))
+
+### Upgrading
+
+- A custom thumbnail folder on a local drive, set under an earlier version, keeps being used with no action needed, as long as it still passes the checks made at every start (for example, it is not inside Prompt Manager's own folder or a folder ComfyUI serves). System shows that it is outside the allowed folders. If you did not choose that folder yourself, switch to the default folder or "Inside each source" in System › Sources & scans.
+- Once you move away from such a folder, you can choose it again only if you list the folder that holds it in `PROMPT_MANAGER_THUMBNAIL_ROOTS` (the README shows how on Windows, Linux, systemd and Docker) and its name is one the Folder name field accepts: at most 64 characters, and a name Windows can hold.
+- A thumbnail folder on a network share, mapped Windows drives included, stops being used: images show their originals and System says so. Switch to the default folder or "Inside each source"; thumbnails are then made again and the old folder is left as it is. On Linux and macOS a mounted network filesystem looks like a local folder and cannot be told apart, so a folder on one keeps being used: move it to a local folder yourself.
+- A default folder can be affected too: after Move library, the default folder under the old data folder is no longer the default. If it no longer passes the start checks, System says so; switch to the new default folder or "Inside each source".
+- New folders are chosen from the default folder or a folder listed in `PROMPT_MANAGER_THUMBNAIL_ROOTS`.
+
 ## v3.8.0 (Old pages removed, Tag cleanup, AVIF)
 
 - **🧹 Tag cleanup**: System › Maintenance finds tags that are whole comma lists and tags used nowhere. You review them and remove only what you tick; a safety backup is always taken first. Later cleanups will be added to the same place ([#618](https://github.com/ComfyAssets/ComfyUI_PromptManager/issues/618))

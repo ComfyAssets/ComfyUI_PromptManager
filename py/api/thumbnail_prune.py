@@ -42,7 +42,12 @@ class ThumbnailPruneMixin:
         location = preview_store.current()
         if setting.mode != preview_store.FOLDER_MODE or not location.available:
             return []
-        marker = preview_location.read_marker(setting.path) or {}
+        if not preview_store.recheck():
+            return []  # the folder no longer passes the rule (#685)
+        try:
+            marker = preview_location.read_marker(setting.path) or {}
+        except preview_location.NotAllowed:
+            return []  # never read through a linked marker (#685)
         install = setting.install
         return self._unlisted_keys(setting, location, marker.get("keys") or {}, install)
 
@@ -143,9 +148,13 @@ class ThumbnailPruneMixin:
         """Remove the previews and temps of one key folder; ``(removed, failed)``."""
         removed = failed = 0
         store = Path(store)
-        if not store.is_dir() or preview_location.is_link_like(store):
+        root = files.StoreRoot.folder(os.path.dirname(store))
+        # Confined first: never a following call through a linked key.
+        if not files._confined(store, root):
             return 0, 0
-        for current, dirs, names in os.walk(store):
+        if preview_location.is_link_like(store) or not store.is_dir():
+            return 0, 0
+        for current, dirs, names in preview_location.walk_no_follow(store):
             dirs[:] = [
                 d for d in dirs if not preview_location.is_link_like(Path(current) / d)
             ]
@@ -155,17 +164,21 @@ class ThumbnailPruneMixin:
                     continue
                 if preview_location.is_link_like(path):
                     continue
+                if not files._confined(path, root):
+                    continue  # checked before each removal (#685)
                 if files.remove_file(path):
                     removed += 1
                 else:
                     failed += 1
-        files.remove_empty_folders(store)
+        files.remove_empty_folders(
+            store, within=files.StoreRoot.folder(os.path.dirname(store))
+        )
         return removed, failed
 
     @staticmethod
     def _forget_key(folder, key, store):
         """Drop *key* from the marker once its folder is gone."""
-        if os.path.exists(store):
+        if os.path.lexists(store):
             return
 
         def forget(marker):

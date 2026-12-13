@@ -22,9 +22,13 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 try:
     from tests.test_thumbnail_auto import AutoThumbnailCase, _entry, WAIT
     from tests.test_api_images import make_png
+    from tests.thumbnail_roots_fixture import allow_thumbnail_parents
+    from tests.thumbnail_roots_fixture import same_origin
 except ImportError:  # discovered with tests/ as the top-level directory
     from test_thumbnail_auto import AutoThumbnailCase, _entry, WAIT
     from test_api_images import make_png
+    from thumbnail_roots_fixture import allow_thumbnail_parents
+    from thumbnail_roots_fixture import same_origin
 
 from py.api import preview_location, preview_store, thumbnail_settings  # noqa: E402
 
@@ -36,6 +40,7 @@ class FolderModeCase(AutoThumbnailCase):
 
     async def asyncSetUp(self):
         await super().asyncSetUp()
+        allow_thumbnail_parents(self, self.comfy_dir)
         self.folder = self.use_folder(self.comfy_dir / "thumbs")
         self.old_store = self.output_dir / "thumbnails"
 
@@ -68,7 +73,11 @@ class TestFolderModeRoutes(FolderModeCase):
         key = self.key_folder().name
         self.assertRegex(key, r"^output-[0-9a-f]{8}$")
         entry = self.marker()["keys"][key]
-        self.assertEqual(entry["path"], str(self.output_dir))
+        # Hashes, never the source's path or file id (#685).
+        self.assertEqual(
+            entry["path_hash"], preview_location.value_hash(str(self.output_dir))
+        )
+        self.assertNotIn(str(self.output_dir), json.dumps(self.marker()))
         self.assertEqual(entry["install"], "install-a")
 
     async def test_another_case_of_the_source_finds_the_same_key(self):
@@ -256,7 +265,9 @@ class TestUnavailableFolder(FolderModeCase):
             ("POST", "/prompt_manager/jobs/thumbnails", {"mode": "missing"}),
         ):
             with self.subTest(url=url):
-                resp = await self.client.request(method, url, json=body)
+                resp = await self.client.request(
+                    method, url, json=body, headers=same_origin(self.client)
+                )
                 self.assertEqual(resp.status, 409)
                 self.assertEqual((await resp.json())["code"], "location-unavailable")
 
@@ -285,6 +296,18 @@ class TestUnavailableFolder(FolderModeCase):
         self.go_missing()
         self.assertEqual(self.api.sweep_thumbnail_temps(), 0)
         self.assertTrue(stray.exists())
+
+    def test_a_key_folder_already_there_leaves_the_folder_available(self):
+        # #685 round 4 follow-up: making a key folder that another writer
+        # (or an earlier call) already made is an answer, not a store
+        # failure; it never marks the folder unreachable, so a request that
+        # comes next is not refused (the Windows 409 in the temp sweep test).
+        self.assertTrue(preview_store.stop_probe())
+        first = preview_store.ensure_store(self.output_dir, create=True)
+        again = preview_store.ensure_store(self.output_dir, create=True)
+        self.assertEqual(first, again)
+        location = preview_store.current()
+        self.assertEqual((location.available, location.problem), (True, None))
 
     async def test_a_stalled_store_call_marks_it_unreachable_and_stops_io(self):
         # Without the probe: woken by the stall, it finds this healthy folder again
@@ -328,7 +351,11 @@ class TestUnavailableFolder(FolderModeCase):
         release.set()
 
     async def test_an_invalid_config_value_writes_nothing_anywhere(self):
-        preview_store.configure({"mode": "folder", "path": "relative/thumbs"})
+        # A well-formed path without a marker id (a refused form such as a
+        # relative path is ``not-allowed`` since review 6).
+        preview_store.configure(
+            {"mode": "folder", "path": str(self.comfy_dir / "thumbs")}
+        )
         location = preview_store.current()
         self.assertEqual((location.available, location.problem), (False, "invalid"))
         make_png(self.output_dir / "n.png", size=(640, 480))
@@ -508,8 +535,10 @@ class TestHostileMarker(FolderModeCase):
         victim = outside / ".v_thumb.part-1-1.webp"
         victim.write_bytes(b"keep me")
         os.utime(victim, (1, 1))
+        # One key folder for the whole test (#685 review 4).
+        key_folder = self.key_folder()
         try:
-            (self.key_folder() / "sub").symlink_to(outside, target_is_directory=True)
+            (key_folder / "sub").symlink_to(outside, target_is_directory=True)
         except OSError:
             self.skipTest("symlinks not permitted")
         real_walk = os.walk
@@ -521,9 +550,9 @@ class TestHostileMarker(FolderModeCase):
 
         with patch.object(thumbnail_encode.os, "walk", windows_walk):
             self.assertEqual(self.api.sweep_thumbnail_temps(), 0)
-            thumbnail_encode.sweep_stray_temps(self.key_folder(), min_age=0)
+            thumbnail_encode.sweep_stray_temps(key_folder, min_age=0)
             resp = await self.client.post("/prompt_manager/images/clear-thumbnails")
-        self.assertEqual(resp.status, 200)
+        self.assertEqual(resp.status, 200, await resp.text())
         self.assertEqual(victim.read_bytes(), b"keep me")
 
     def test_the_temp_sweep_leaves_a_temp_the_store_does_not_own(self):

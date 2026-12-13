@@ -79,6 +79,9 @@ def _has_original(root, rel_dir, base, extension):
     """Whether a media file in ``<root>/<rel_dir>`` owns this preview."""
     folder = Path(root).joinpath(*rel_dir)
     try:
+        # Never through a linked gallery subfolder (#685 review 4).
+        if rel_dir and preview_location.first_link(root, folder) is not None:
+            return False
         with os.scandir(folder) as entries:
             for entry in entries:
                 stem, source_ext = os.path.splitext(entry.name)
@@ -199,12 +202,91 @@ class FolderGone(Exception):
     """The destination cannot take writes any more (abort the move)."""
 
 
-def _make_folders(base, relative_dir, created):
+class LinkedDestination(Exception):
+    """A link below the new store, in a subfolder or at a preview's own
+    name: the whole move fails and is rolled back (#685 review 4)."""
+
+
+def refuse_linked_destination(store, destination):
+    """Raise LinkedDestination when *store*, or anything from it down to
+    *destination* (the preview itself included), is a link, looked at top
+    down with lstat only."""
+    try:
+        if preview_location.is_link_like(store):
+            raise LinkedDestination("a link in the destination")
+    except OSError as error:
+        raise LinkedDestination("a link in the destination") from error
+    if preview_location.first_link(store, destination) is not None:
+        raise LinkedDestination("a link in the destination")
+
+
+@dataclass(frozen=True)
+class StoreRoot:
+    """Where the move may write, copy or remove previews (#685), named by
+    the caller, never guessed from a folder's name:
+
+    - ``folder``: the thumbnail folder, which must be an allowed folder;
+    - ``source``: one source's own ``<source>/thumbnails`` folder, for a
+      source the caller took from its listed sources.
+    """
+
+    kind: str
+    base: str
+    source: str | None = None
+
+    @classmethod
+    def folder(cls, folder):
+        return cls("folder", str(folder))
+
+    @classmethod
+    def of_source(cls, source):
+        return cls(
+            "source",
+            os.path.join(str(source), preview_location.SOURCE_STORE_NAME),
+            str(source),
+        )
+
+    def check(self, path):
+        """Raise NotAllowed unless this store root may hold previews now and
+        *path* resolves inside it."""
+        if self.kind == "folder":
+            preview_location.require_allowed(self.base)
+        elif self.kind == "source" and self.source:
+            expected = os.path.join(self.source, preview_location.SOURCE_STORE_NAME)
+            if os.path.normcase(expected) != os.path.normcase(self.base):
+                raise preview_location.NotAllowed("not a source's own store")
+            if preview_location.is_link_like(self.base):
+                raise preview_location.NotAllowed("a linked store")
+        else:
+            raise preview_location.NotAllowed("an unknown store")
+        # Top down from the store root, never through a link, before
+        # anything resolves the path (#685 round 4).
+        if preview_location.first_link(self.base, path) is not None:
+            raise preview_location.NotAllowed("a link in the store")
+        preview_location.require_inside(str(path), self.base)
+
+
+def _confined(path, within):
+    """Whether *path* may be written or removed: inside the store root
+    *within* (``StoreRoot``) that may hold previews now (#685, the second
+    line of defense)."""
+    try:
+        within.check(path)
+    except (preview_location.NotAllowed, OSError):
+        logger.warning(f"Refusing a thumbnail path outside its folder: {path}")
+        return False
+    return True
+
+
+def _make_folders(base, relative_dir, created, *, within):
     """Make ``base/relative_dir`` one folder at a time (*base* must exist);
-    every folder made is added to *created*."""
+    every folder made is added to *created*. Each must resolve inside
+    *within* (CopyFailed otherwise)."""
     current = Path(base)
     for part in relative_dir:
         current = current / part
+        if not _confined(current, within):
+            raise CopyFailed("Outside the thumbnail folder; left as it is")
         try:
             os.mkdir(current)
             created.append(str(current))
@@ -217,7 +299,7 @@ def _make_folders(base, relative_dir, created):
                 "Its folder could not be made; made again on view"
             ) from error
         if preview_location.is_link_like(current):
-            raise CopyFailed("a link in the destination")
+            raise LinkedDestination("a link in the destination")
 
 
 def refuse_links(base, relative_dir):
@@ -228,13 +310,46 @@ def refuse_links(base, relative_dir):
         if part is not None:
             current = current / part
         if preview_location.is_link_like(current):
-            raise CopyFailed("a link in the destination")
+            raise LinkedDestination("a link in the destination")
 
 
-def copy_one(source, destination, size, mtime_ns, created, *, long_paths=None):
+def _require_regular(source, base=None):
+    """Raise CopyFailed unless *source* is a regular file and not a link,
+    looked at with lstat before it is opened (#685 round 4); with *base*
+    (its old store), nothing on the way down from it is a link either."""
+    try:
+        if base is not None and preview_location.first_link(base, source):
+            raise CopyFailed("a link in the old folder; left as it is")
+        info = os.lstat(source)
+    except FileNotFoundError as error:
+        raise CopyFailed("Could not be read; made again on view") from error
+    except (OSError, ValueError) as error:
+        raise CopyFailed("Could not be read; made again on view") from error
+    attributes = getattr(info, "st_file_attributes", 0)
+    if (
+        not stat_module.S_ISREG(info.st_mode)
+        or attributes & preview_location.FILE_ATTRIBUTE_REPARSE_POINT
+    ):
+        raise CopyFailed("Not a regular file; left as it is")
+
+
+def copy_one(
+    source,
+    destination,
+    size,
+    mtime_ns,
+    created,
+    *,
+    within,
+    long_paths=None,
+    source_base=None,
+):
     """Copy one preview; returns ``"moved"`` or ``"skipped"`` (already
-    there). Raises CopyFailed (this file) or FolderGone (the destination)."""
+    there). Raises CopyFailed (this file, or a destination that does not
+    resolve inside *within*) or FolderGone (the destination)."""
     destination = Path(destination)
+    if not _confined(destination, within):
+        raise CopyFailed("Outside the thumbnail folder; left as it is")
     if too_long(destination, long_paths):
         raise CopyFailed("Path too long for Windows; the original is shown")
     wanted = rounded_mtime_ns(mtime_ns)
@@ -251,36 +366,83 @@ def copy_one(source, destination, size, mtime_ns, created, *, long_paths=None):
         and existing.st_mtime_ns == wanted
     ):
         return "skipped"
+    _require_regular(source, source_base)
     temp = destination.with_name(
         destination.name + MOVE_TEMP_SUFFIX.format(token=secrets.token_hex(4))
     )
+    created = False
     try:
-        shutil.copyfile(source, temp)
-        if os.stat(temp).st_size != size:
+        _copy_exclusive(source, temp)
+        created = True
+        if os.stat(temp, follow_symlinks=False).st_size != size:
             raise CopyFailed("The copy did not match; made again on view")
-        os.utime(temp, ns=(wanted, wanted))
+        _set_mtime(temp, wanted)
+        # Checked again just before the rename: the folder is still allowed,
+        # the destination still inside it and the temp still our file.
+        if not _confined(destination, within) or preview_location.is_link_like(temp):
+            raise CopyFailed("Outside the thumbnail folder; left as it is")
         os.replace(temp, destination)
     except CopyFailed:
-        _unlink(temp)
+        _unlink_created(temp, created, within)
         raise
     except FileNotFoundError as error:
-        _unlink(temp)
+        _unlink_created(temp, created, within)
         if not Path(source).exists():
             raise CopyFailed("Could not be read; made again on view") from error
         raise FolderGone(str(error)) from error
     except OSError as error:
-        _unlink(temp)
+        _unlink_created(temp, created, within)
         if error.errno in (errno.ENOSPC, errno.EDQUOT, errno.EROFS):
             raise FolderGone(str(error)) from error
         raise CopyFailed("Could not be copied; made again on view") from error
     return "moved"
 
 
-def _unlink(path):
+def _set_mtime(temp, wanted):
+    """Set the temp copy's times without following a link: where
+    ``os.utime`` cannot skip links (Windows), the temp, made with O_EXCL just
+    before, must still be a regular file and not a link."""
+    if os.utime in os.supports_follow_symlinks:
+        os.utime(temp, ns=(wanted, wanted), follow_symlinks=False)
+        return
+    if preview_location.is_link_like(temp):
+        raise CopyFailed("Outside the thumbnail folder; left as it is")
+    os.utime(temp, ns=(wanted, wanted))
+
+
+def _copy_exclusive(source, temp):
+    """Copy *source* to a new *temp*, created with ``O_CREAT | O_EXCL`` so a
+    file or link already there is never written through; the handle is
+    closed before anything renames or removes it (Windows)."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+    handle = os.open(temp, flags, 0o644)
+    try:
+        with os.fdopen(handle, "wb") as out, open(source, "rb") as src:
+            shutil.copyfileobj(src, out)
+    except BaseException:
+        # Ours (just made): removed once its handle is closed.
+        try:
+            os.unlink(temp)
+        except OSError:
+            pass  # swept with the temps at the next start
+        raise
+
+
+def _unlink_created(temp, created, within):
+    """Remove a temp only when this call made it: a name that was already
+    taken is someone else's file and stays (#685)."""
+    if created:
+        _unlink(temp, within=within)
+
+
+def _unlink(path, *, within):
     """Remove a copy's temp file after a failed copy; True when it is gone.
 
     One that cannot go (a Windows lock, permissions) is logged with its path;
-    the next start's temp sweep removes it (``.pm-move-*.tmp``)."""
+    the next start's temp sweep removes it (``.pm-move-*.tmp``). A path that
+    does not resolve inside *within* is never removed (False)."""
+    if not _confined(path, within):
+        return False
     try:
         os.unlink(path)
         return True
@@ -315,18 +477,22 @@ def remove_file(path, *, sleep=time.sleep):
     return False
 
 
-def remove_empty_folders(top, *, keep_top=False):
+def remove_empty_folders(top, *, within, keep_top=False):
     """``rmdir`` the empty folders below *top* (and *top*), bottom-up, never
     through a link. A folder holding only OS metadata files loses them first.
-    Returns the folders that could not be removed."""
+    *top* must resolve inside the store root *within* (``StoreRoot``);
+    otherwise nothing is touched. Returns the folders that could not be
+    removed."""
     top = Path(top)
     left = []
-    if not top.is_dir() or preview_location.is_link_like(top):
+    if not _confined(top, within):
+        return [top]
+    if preview_location.is_link_like(top) or not top.is_dir():
         return left
     # Top-down, pruning every link, junction or reparse point, then bottom-up:
     # never into a folder outside *top* (Windows junctions included).
     folders = []
-    for folder, dirs, _files in os.walk(top):
+    for folder, dirs, _files in preview_location.walk_no_follow(top):
         folder = Path(folder)
         dirs[:] = [d for d in dirs if not preview_location.is_link_like(folder / d)]
         folders.append(folder)

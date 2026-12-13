@@ -123,6 +123,8 @@ class TestRefreshOrder(unittest.TestCase):
 
         with (
             patch.object(preview_store, "_parsed", parsed),
+            patch.object(preview_store, "_verified", True),  # passed the rule
+            patch.object(preview_store, "_verify_in_force", lambda _p: True),
             patch.object(preview_location, "folder_state", state),
             patch.object(preview_store, "_set_state", set_state),
         ):
@@ -141,3 +143,38 @@ class TestRefreshOrder(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestAKeyJustWrittenIsKept(unittest.TestCase):
+    """A check that read the marker before a source's new key was written
+    never drops that key when it publishes later (Windows full run of
+    606ed6d5: the source's previews were not found until the next check)."""
+
+    def test_an_older_check_never_overwrites_a_key_just_written(self):
+        parsed = preview_location.ParsedLocation(
+            mode=preview_store.FOLDER_MODE, path="/thumbs", id="x"
+        )
+        for name in ("_available", "_problem", "_published_order"):
+            self.addCleanup(setattr, preview_store, name, getattr(preview_store, name))
+        self.addCleanup(preview_store._keys.clear)
+        started, release = threading.Event(), threading.Event()
+
+        def state(_path, _expected_id):
+            started.set()
+            self.assertTrue(release.wait(WAIT))
+            return (True, None, {"id": "x", "keys": {}})  # read before the key
+
+        with (
+            patch.object(preview_store, "_parsed", parsed),
+            patch.object(preview_store, "_verified", True),
+            patch.object(preview_store, "_verify_in_force", lambda _p: True),
+            patch.object(preview_location, "folder_state", state),
+        ):
+            older = threading.Thread(target=preview_store.refresh)
+            older.start()
+            self.assertTrue(started.wait(WAIT))
+            written = {"id": "x", "keys": {"out-0123abcd": {"install": "i"}}}
+            preview_store._set_keys(parsed, written)
+            release.set()
+            older.join(WAIT)
+            self.assertIn("out-0123abcd", preview_store._keys)

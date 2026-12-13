@@ -93,6 +93,7 @@ class TestLocationRoute(LibraryAPITestCase):
                 "config_moves": True,
                 # #320 D201: previews kept inside each source (no folder).
                 "thumbnails_folder": None,
+                "thumbnails_default": False,
             },
         )
 

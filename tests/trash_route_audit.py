@@ -15,9 +15,13 @@ KNOWN_FILE_READERS = frozenset(
         "images.py:os.open(",
         "__init__.py:Image.open(",
         "logging_routes.py:os.open(",
-        # The thumbnail folder's marker lock file (#320), never a media file.
+        # The thumbnail folder's marker lock and temp files (#320, #685), never
+        # a media file.
         "preview_location.py:os.open(",
         "thumbnail_auto.py:FileResponse(",
+        # A move's temp copy, created with O_EXCL for writing (#685); the
+        # preview it copies was found by the move's own scan.
+        "thumbnail_move_files.py:os.open(",
         "thumbnail_encode.py:Image.open(",
     }
 )

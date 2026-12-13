@@ -213,9 +213,28 @@ Download or unload tagging models in System > Auto-tagging.
 
 Set `PROMPT_MANAGER_DATA_DIR` to an absolute folder to keep the library somewhere else. `config.json` can hold your CivitAI key, so treat it as private.
 
+### Keeping thumbnails in another folder
+
+System > Sources & scans > Thumbnail location keeps thumbnails inside each source, or in one folder. The one folder is either the default folder next to your library, or a folder you name inside a folder you have allowed. To allow folders, list them in the `PROMPT_MANAGER_THUMBNAIL_ROOTS` environment variable before ComfyUI starts, separated by `;` on Windows and `:` on Linux and macOS. Each listed folder must already exist on a local drive. Network shares are refused: `\\server\share` paths, and mapped network drives on Windows. On Linux and macOS a mounted network filesystem looks like a local folder and cannot be told apart, so do not list one. The Location list then offers each of these folders, and you type the name of the folder Prompt Manager makes inside it.
+
+Windows, portable ComfyUI: add a line to `run_nvidia_gpu.bat` (or the `.bat` file you start ComfyUI with), before the line that starts it:
+
+```bat
+set PROMPT_MANAGER_THUMBNAIL_ROOTS=D:\Fast;E:\Cache
+```
+
+Linux or macOS, from a shell:
+
+```sh
+PROMPT_MANAGER_THUMBNAIL_ROOTS=/mnt/fast:/mnt/cache python main.py
+```
+
+A systemd service gets `Environment=PROMPT_MANAGER_THUMBNAIL_ROOTS=/mnt/fast` in its `[Service]` section, and a Docker container gets `-e PROMPT_MANAGER_THUMBNAIL_ROOTS=/mnt/fast` (or an `environment:` entry in Compose), with that folder mounted into the container.
+
 ## Upgrading from an earlier version
 
 - **Python 3.12 or newer is now required.**
+- **Thumbnails kept in a folder of your own.** A security update made at the request of the Comfy Registry's security review limits where thumbnails may be kept: new folders are chosen from the default folder or a folder listed in `PROMPT_MANAGER_THUMBNAIL_ROOTS` (see [Keeping thumbnails in another folder](#keeping-thumbnails-in-another-folder)). A custom folder on a local drive set under an earlier version keeps being used, with no action needed, as long as it still passes the checks made at every start (for example, it is not inside Prompt Manager's own folder or a folder ComfyUI serves). If you did not choose it yourself, switch to the default folder or "Inside each source" in System > Sources & scans. Once you move away from it, you can choose it again only if you list the folder that holds it and its name is one the Folder name field accepts (at most 64 characters, a name Windows can hold). A folder on a network share, mapped Windows drives included, is no longer used: images show their originals and System says so. Switch to the default folder or "Inside each source"; thumbnails are then made again and the old folder is left as it is. On Linux and macOS a mounted network filesystem looks like a local folder and cannot be told apart, so a folder on one keeps being used: move it to a local folder yourself. A default folder can be affected too: after Move library, the default folder under the old data folder is no longer the default; if it no longer passes the start checks, System says so, and you switch to the new default folder or "Inside each source".
 - **Your library stays where it is until you choose.** The workspace offers two choices. **Move library** makes a verified copy in `user/__promptmanager/` and renames the old files without deleting them. **Keep it here** leaves the library in place.
 - **Older images.** A one-time notice offers a metadata scan that links them to prompts and negatives. Scans don't count as new runs.
 - **Going back isn't supported.** Prompt Manager now stores each workflow once, and an older version shows new records without their workflow or prompt graph. Back up first in System > Backup & export. See [the old README's changelog](README-legacy.md#changelog) for the manual way back.

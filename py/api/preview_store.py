@@ -48,6 +48,8 @@ FOLDER_MODE = preview_location.FOLDER_MODE
 PROBE_INTERVAL = 5.0
 IO_BUDGET = 2.0
 PROBE_THREAD = "pm-preview-probe"
+# The problem of a configured folder that may not hold thumbnails (#685).
+NOT_ALLOWED = "not-allowed"
 
 
 @dataclass(frozen=True)
@@ -68,7 +70,20 @@ _generation = 0
 _state_lock = threading.Lock()
 _parsed = preview_location.ParsedLocation()
 _available = True
+# Whether the folder in force passed the allowed-folder rule (#685).
+_verified = False
+# The startup check still owed by the folder in force (#685 round 4): None
+# when none is owed, AWAITING_STARTUP until the package's startup supplies
+# its context (the import is text only), else that context, kept until its
+# full check has passed. A folder that owes one is never available.
+AWAITING_STARTUP = object()
+_startup = None
 _problem = None
+# Which ``configure`` put the setting in force (round 7): the kept-folder
+# record of ``preview_location`` belongs to one epoch, so a check still
+# running for a replaced setting records nothing usable.
+_epoch = 0
+_epochs = 0
 # The newest check whose answer was published.
 _published_order = 0
 _keys = {}
@@ -119,43 +134,56 @@ def _within(path, folder):
 # ── the setting and availability ─────────────────────────────────────
 
 
-def configure(value, *, context=None, check=True):
+def configure(value, *, context=None, check=True, verify=True):
     """Use the ``thumbnails.location`` *value* (config.json) from now on.
 
-    A folder location is validated against *context* (``startup`` rules: a
-    problem other than an unreachable folder makes it ``invalid``), then
-    checked once; the probe keeps checking it. Swapped under ``write_lock``
-    with a generation bump, so no write that started before lands.
+    A folder location must be an allowed folder (#685): a network spelling
+    is refused from its text; with *verify* the rule is applied at once on a
+    bounded worker, else (the package's import: text only) the probe applies
+    it before the folder is ever looked at. It is then validated against
+    *context* (``startup`` rules: a problem other than an unreachable folder
+    makes it ``invalid``) and checked once; the probe keeps checking it.
+    Swapped under ``write_lock`` with a generation bump, so no write that
+    started before lands.
     """
-    global _parsed, _available, _problem, _generation
-    parsed = preview_location.parse_location(value)
+    global _parsed, _available, _problem, _generation, _verified, _startup
+    global _epoch, _epochs
+    # A kept folder is only ever the one put in force here (round 7).
+    with _state_lock:
+        _epochs += 1
+        epoch = _epochs
+    preview_location.forget_kept()
+    parsed = not_allowed_checked(preview_location.parse_location(value))
+    verified = False
+    startup = None
+    if parsed.mode == FOLDER_MODE and parsed.problem is None:
+        # Owed until its full check passed: the import has no context yet,
+        # and a check that does not finish is tried again (round 4).
+        startup = context if verify else AWAITING_STARTUP
+    if parsed.mode == FOLDER_MODE and parsed.problem is None and verify:
+        parsed, verified = _verify(parsed, epoch)
     problem = parsed.problem
-    if parsed.mode == FOLDER_MODE and problem is None and context is not None:
-        code = preview_location.location_problem(
-            parsed.path, purpose="startup", context=context
-        )
-        if code == "location-unavailable":
-            problem = "unreachable"
-        elif code is not None:
-            problem = "invalid"
-            parsed = preview_location.ParsedLocation(
-                mode=FOLDER_MODE,
-                path=parsed.path,
-                id=parsed.id,
-                install=parsed.install,
-                cleanup=parsed.cleanup,
-                problem="invalid",
-            )
+    if not verified and problem is None and parsed.mode == FOLDER_MODE:
+        problem = "unreachable" if verify else None
+    elif parsed.mode == FOLDER_MODE and problem is None and context is not None:
+        parsed, problem, passed = _startup_verdict(parsed, context)
+        if passed:
+            startup = None
+    if problem not in (None, "unreachable"):
+        startup = None
     with write_lock:
         with _state_lock:
             _parsed = parsed
+            _epoch = epoch
             _available = parsed.mode == SOURCE_MODE
             _problem = problem if parsed.mode == FOLDER_MODE else None
+            _verified = verified
+            _startup = startup
             _keys.clear()
             _key_cache.clear()
         _generation += 1
     if parsed.mode == FOLDER_MODE:
-        if check and parsed.problem is None:
+        if check and parsed.problem is None and verified and startup is None:
             refresh()
         _probe.start()
     else:
@@ -163,11 +191,142 @@ def configure(value, *, context=None, check=True):
     return current()
 
 
+def _startup_verdict(parsed, context, timeout=None):
+    """``(parsed, problem, passed)``: the startup rules for *parsed* (a
+    folder that passed the allowed-folder rule) against *context*. A check
+    that does not finish (no answer in time, an I/O error, the folder not
+    there) is ``unreachable`` and not passed: it is owed again. A rule that
+    fails sets the setting's problem (``not-allowed`` or ``invalid``)."""
+    try:
+        if timeout is None:
+            code = preview_location.location_problem(
+                parsed.path, purpose="startup", context=context
+            )
+        else:
+            code = preview_location._timed(
+                lambda: preview_location.location_problem(
+                    parsed.path, purpose="startup", context=context
+                ),
+                timeout,
+            )
+    except (TimeoutError, OSError):
+        return parsed, "unreachable", False
+    if code == "location-unavailable":
+        return parsed, "unreachable", False
+    if code is None:
+        return parsed, None, True
+    problem = NOT_ALLOWED if code == "location-not-allowed" else "invalid"
+    return replace(parsed, problem=problem), problem, False
+
+
+def _owed_startup(parsed):
+    """Run the startup check *parsed* still owes (the probe, a refresh);
+    True when none is owed any more. Until then it is unavailable."""
+    global _parsed, _available, _problem, _startup
+    startup = _startup
+    if startup is None:
+        return True
+    if startup is AWAITING_STARTUP:
+        return False  # the startup has not supplied its context yet
+    checked, problem, passed = _startup_verdict(
+        parsed, startup, preview_location.VALIDATION_TIMEOUT
+    )
+    with _state_lock:
+        if _parsed is not parsed or _startup is not startup:
+            return False  # the setting changed meanwhile
+        if passed:
+            _startup = None
+            return True
+        _available, _problem = False, problem
+        if checked.problem is not None:
+            _parsed, _startup = checked, None
+    return False
+
+
+def not_allowed_checked(parsed):
+    """*parsed* with problem ``not-allowed`` when its path is one the text
+    rules refuse (a network or device path, a relative spelling, a name
+    Windows cannot hold), from its text alone (#685; review 6: one status
+    for every refused form). The full rule runs in ``_verify``."""
+    if parsed.mode != FOLDER_MODE or not isinstance(parsed.path, str):
+        return parsed
+    if preview_location.form_problem(parsed.path) is not None:
+        return replace(parsed, problem=NOT_ALLOWED)
+    return parsed
+
+
+def epoch():
+    """The newest epoch (see ``_epoch``): the setting being put in force by
+    ``configure``, or the one in force. Kept-folder records of an older
+    epoch never count."""
+    return _epochs
+
+
+def _verify(parsed, epoch_now):
+    """``(parsed, verified)``: the folder in *parsed* checked against the
+    allowed folders on a bounded worker. Not allowed: problem
+    ``not-allowed``, so nothing is ever read, written or removed there and
+    originals are shown. No answer in time: not verified (the probe tries
+    again)."""
+    reason = []
+    try:
+        resolved = preview_location.allowed_folder_within(
+            parsed.path, IO_BUDGET, reason=reason
+        )
+    except (TimeoutError, OSError):
+        return parsed, False
+    # The rule's own answer (review 4): a listed root that could not be
+    # looked at is an outage the probe retries, never latched.
+    if resolved is None and reason:
+        return parsed, False
+    # A local folder from config.json keeps working (maintainer ruling
+    # 2026-12-13, round 7): no request can store a path any more. One that
+    # was allowed at its first check and is not now is never kept.
+    try:
+        settled = preview_location._timed(
+            lambda: preview_location.settle_in_force(parsed.path, resolved, epoch_now),
+            IO_BUDGET,
+        )
+    except (TimeoutError, OSError):
+        return parsed, False
+    if settled is None:
+        return replace(parsed, problem=NOT_ALLOWED), False
+    return parsed, True
+
+
+def is_kept():
+    """Whether the folder in force is the kept folder: trusted, but outside
+    the default and the listed roots (#685 round 7)."""
+    trusted = trusted_folder()
+    return bool(trusted) and preview_location.is_kept_spelling(trusted)
+
+
+def trusted_folder():
+    """The folder in use when it passed the allowed-folder rule, else None
+    (nothing may compare against it on disk)."""
+    parsed = _parsed
+    if parsed.mode != FOLDER_MODE or parsed.problem is not None or not _verified:
+        return None
+    return parsed.path
+
+
+def rejected_folder():
+    """The folder in use when it is not (or not yet) trusted, as text."""
+    parsed = _parsed
+    if parsed.mode != FOLDER_MODE or not isinstance(parsed.path, str):
+        return None
+    return None if trusted_folder() else parsed.path
+
+
 def refresh():
     """Check the folder now (bounded by IO_BUDGET); returns availability."""
     parsed = _parsed
     if parsed.mode != FOLDER_MODE or parsed.problem is not None:
         return parsed.mode == SOURCE_MODE
+    # The rule again at every check (#685): a listed root that changed, or
+    # a folder turned into a link, makes the folder unavailable.
+    if not _verify_in_force(parsed) or not _owed_startup(parsed):
+        return False
     try:
         (available, problem, marker), order = _probe.ordered_check(
             parsed.path, parsed.id
@@ -179,11 +338,68 @@ def refresh():
     return available
 
 
+def in_thumbnail_folder(path, *, either_way=False):
+    """Whether *path* lies in the thumbnail folder in use (or, with
+    *either_way*, holds it). A folder that passed the rule is compared on
+    disk; one that is not (or not yet) trusted by text only, so it is never
+    resolved or looked at (#685)."""
+    trusted = trusted_folder()
+    if trusted:
+        inside = preview_location._inside
+        return inside(path, [trusted]) or (either_way and inside(trusted, [path]))
+    rejected = rejected_folder()
+    if not rejected:
+        return False
+    text_inside = preview_location._text_inside
+    return text_inside(str(path), rejected) or (
+        either_way and text_inside(rejected, str(path))
+    )
+
+
+def recheck():
+    """Apply the allowed-folder rule to the folder in use again, bounded
+    (before a prune or a move reads it); True when it still passes. A folder
+    that fails is unavailable from now on."""
+    parsed = _parsed
+    if parsed.mode != FOLDER_MODE or parsed.problem is not None:
+        return False
+    return _verify_in_force(parsed)
+
+
+def _verify_in_force(parsed):
+    """Apply the allowed-folder rule to the setting in force (the probe, or
+    a check after the package's text-only import); True when it passed."""
+    global _parsed, _available, _problem, _verified
+    with _state_lock:
+        if _parsed is not parsed:
+            return False  # the setting changed already
+        epoch_now = _epoch
+    checked, verified = _verify(parsed, epoch_now)
+    with _state_lock:
+        if _parsed is not parsed:
+            return False  # the setting changed meanwhile
+        if checked.problem is not None:
+            _parsed, _available, _problem = checked, False, checked.problem
+            logger.warning(
+                "The thumbnail folder is not an allowed folder: originals are "
+                "shown and nothing is written there"
+            )
+        elif not verified:
+            _available, _problem = False, "unreachable"
+        _verified = verified
+    return verified
+
+
 def _set_keys(parsed, marker):
-    """Take the keys of a marker just written (availability unchanged)."""
+    """Take the keys of a marker just written (availability unchanged). It
+    claims a check order of its own, so a check that read the marker before
+    this write never publishes its older keys over it."""
+    global _published_order
+    order = _probe.claim_order()
     with _state_lock:
         if _parsed is not parsed:
             return
+        _published_order = max(_published_order, order)
         keys = dict((marker or {}).get("keys") or {})
         if keys != _keys:
             _keys.clear()
@@ -244,8 +460,8 @@ def note_failure():
 @contextmanager
 def store_io():
     """Around a store call in folder mode: an I/O error (other than a file
-    that is not there) or a call over IO_BUDGET marks the folder
-    unreachable."""
+    that is not there, or one already there) or a call over IO_BUDGET marks
+    the folder unreachable."""
     if _parsed.mode != FOLDER_MODE:
         yield
         return
@@ -253,7 +469,11 @@ def store_io():
     try:
         yield
     except OSError as error:
-        if not isinstance(error, (FileNotFoundError, NotADirectoryError)):
+        # An answer about one path, not a failing folder: a key folder
+        # another writer already made raises FileExistsError (#685).
+        if not isinstance(
+            error, (FileNotFoundError, NotADirectoryError, FileExistsError)
+        ):
             note_failure()
         raise
     finally:
@@ -276,6 +496,13 @@ class _Probe:
     def check(self, path, expected_id):
         """``folder_state`` within IO_BUDGET; see :meth:`ordered_check`."""
         return self.ordered_check(path, expected_id)[0]
+
+    def claim_order(self):
+        """A new order number for an answer published without a check (a
+        marker just written): every check started before it is older."""
+        with self._lock:
+            self._order += 1
+            return self._order
 
     def latest_order(self):
         """The order number of the check started last."""
@@ -499,14 +726,13 @@ def _assign_key(root, location):
         keys = marker["keys"]
         key = preview_location.find_key(keys, spelling, identity, dev_ino)
         if key is None:
-            taken = {k: v.get("identity") for k, v in keys.items()}
-            key = preview_location.source_key(spelling, identity, taken)
-            keys[key] = {
-                "path": spelling,
-                "identity": identity,
-                "dev_ino": dev_ino,
-                "install": parsed.install,
+            taken = {
+                k: preview_location.entry_identity_hash(v) for k, v in keys.items()
             }
+            key = preview_location.source_key(spelling, identity, taken)
+            keys[key] = preview_location.marker_entry(
+                spelling, identity, dev_ino, parsed.install
+            )
         assigned["key"] = key
 
     try:
@@ -566,7 +792,10 @@ def make_parent(dst, location=None):
     with store_io():
         if not location.available or not folder.is_dir():
             raise FileNotFoundError(errno.ENOENT, "thumbnail folder unavailable")
-        marker = preview_location.read_marker(str(folder))
+        try:
+            marker = preview_location.read_marker(str(folder))
+        except preview_location.NotAllowed:
+            marker = None
         if marker is None or marker.get("id") != _parsed.id:
             note_failure()
             raise FileNotFoundError(errno.ENOENT, "thumbnail folder unavailable")

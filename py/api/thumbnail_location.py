@@ -11,7 +11,7 @@ import os
 
 from aiohttp import web
 
-from . import preview_location, preview_store
+from . import preview_location, preview_store, thumbnail_roots
 
 try:
     from ...utils import library_location
@@ -25,11 +25,9 @@ NODE_FOLDER = os.path.dirname(
 
 
 def default_path():
-    """``<data folder>/data/thumbnails`` (D7B), or None when unknown."""
-    try:
-        return library_location.cache_dir("thumbnails")
-    except Exception:  # no data folder can be decided: no default
-        return None
+    """``<data folder>/data/thumbnails`` (D7B), or None when unknown
+    (``preview_location.default_folder``, the one the rules allow)."""
+    return preview_location.default_folder()
 
 
 def location_refusal(location=None):
@@ -87,15 +85,15 @@ class ThumbnailLocationMixin:
             contained.append(library_location.config_location()[1])
         except Exception:  # no data folder can be decided
             self.logger.debug("No library folder for the thumbnail check")
-        setting = preview_store.setting()
         return preview_location.Context(
             roots=self._all_source_roots(),
             contained=tuple(contained),
             node_folder=NODE_FOLDER,
             default_path=default_path(),
-            current_path=(
-                setting.path if setting.mode == preview_store.FOLDER_MODE else None
-            ),
+            # A folder in use that is not allowed is compared by text only,
+            # never resolved or looked at (#685).
+            current_path=preview_store.trusted_folder(),
+            rejected_path=preview_store.rejected_folder(),
         )
 
     def use_preview_location(self):
@@ -105,10 +103,16 @@ class ThumbnailLocationMixin:
         written to the sources meanwhile. No filesystem access."""
         from ..config import PromptManagerConfig
 
+        # No move or folder action until the startup thread put it in force
+        # (review 7 B1; ``start_preview_location`` ends this).
+        self._location_pending = True
         try:
+            # Text only: the allowed-folder rule and every check that looks
+            # at the folder run later, off the import (#685).
             return preview_store.configure(
-                PromptManagerConfig.THUMBNAIL_LOCATION, check=False
+                PromptManagerConfig.THUMBNAIL_LOCATION, check=False, verify=False
             )
+
         except Exception:
             self.logger.warning("The thumbnail location is unusable", exc_info=True)
             preview_store.mark_invalid()
@@ -117,9 +121,17 @@ class ThumbnailLocationMixin:
     def start_preview_location(self):
         """Parse and check the configured location once (startup thread);
         the probe takes over. Never raises; a check that fails leaves a
-        folder location unavailable (``invalid``), never the sources."""
+        folder location unavailable (``invalid``), never the sources. Moves
+        and folder actions are admitted once it has returned (review 7)."""
+        try:
+            return self._start_preview_location()
+        finally:
+            self._location_pending = False
+
+    def _start_preview_location(self):
         from ..config import PromptManagerConfig
 
+        thumbnail_roots.roots()  # read (and logged) here, off the server loop
         try:
             value = PromptManagerConfig.THUMBNAIL_LOCATION
             parsed = preview_location.parse_location(value)
@@ -137,7 +149,22 @@ class ThumbnailLocationMixin:
             ):
                 preview_store.mark_invalid()
             return preview_store.current()
-        if location.mode == preview_store.FOLDER_MODE and not location.available:
+        if location.problem == preview_store.NOT_ALLOWED:
+            self.logger.warning(
+                "A security update limits where thumbnails may be kept: the "
+                f"thumbnail folder {location.path} can't hold thumbnails (a "
+                "network share, mapped drives included, a link, or not a plain "
+                "local folder), so originals are shown and nothing is written "
+                "there. Move the thumbnails to the default folder or inside "
+                "each source (System › Sources & scans)."
+            )
+        elif preview_store.is_kept():
+            self.logger.info(
+                f"The thumbnail folder {location.path} is outside the allowed "
+                "folders and keeps working. To choose it again after moving "
+                f"away, list the folder that holds it in {thumbnail_roots.ROOTS_ENV}."
+            )
+        elif location.mode == preview_store.FOLDER_MODE and not location.available:
             self.logger.warning(
                 "The thumbnail folder is unavailable "
                 f"({location.problem or 'checking'}): originals are shown and "
@@ -147,7 +174,8 @@ class ThumbnailLocationMixin:
 
     def _thumbnail_location_payload(self, *, with_path):
         """``{mode, available, problem}`` plus, for the settings GET only,
-        ``path`` and ``default_path`` (D6A)."""
+        ``path`` and ``default_path`` (D6A), the listed roots (``{id,
+        path}``) and the folder in use as a root id and name (#685)."""
         location = preview_store.current()
         payload = {
             "mode": location.mode,
@@ -159,4 +187,25 @@ class ThumbnailLocationMixin:
             payload["default_path"] = default_path()
             # Old copies a move still has to remove (#320 Part 3).
             payload["cleanup_pending"] = len(preview_store.setting().cleanup)
+            payload.update(_roots_payload(location))
         return payload
+
+
+def _roots_payload(location):
+    """The listed roots and the folder in use as ``root`` and ``name``
+    (None when it is not allowed: the page then says why and how to fix it
+    from ``problem`` and ``path``)."""
+    # The roots as read at startup: nothing is looked at on the server loop.
+    listed = thumbnail_roots.loaded_roots()
+    root = name = None
+    if location.path and location.problem != preview_store.NOT_ALLOWED:
+        root, name = preview_location.describe_folder(location.path, roots=listed)
+    return {
+        # As the operator listed them: the folder is built from this spelling.
+        "roots": [{"id": r.id, "path": r.spelling} for r in listed],
+        "roots_env": thumbnail_roots.ROOTS_ENV,
+        "root": root,
+        "name": name,
+        # A custom folder from an earlier version, kept working (round 7).
+        "kept": preview_store.is_kept(),
+    }

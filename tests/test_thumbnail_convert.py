@@ -22,8 +22,10 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 try:
     from tests.test_api_images import ThumbnailTestCase, make_png
+    from tests.thumbnail_roots_fixture import same_origin
 except ImportError:  # discovered with tests/ as the top-level directory
     from test_api_images import ThumbnailTestCase, make_png
+    from thumbnail_roots_fixture import same_origin
 
 from PIL import Image  # noqa: E402
 
@@ -66,7 +68,9 @@ class ConvertCase(ThumbnailTestCase):
         return preview
 
     async def _convert(self):
-        resp = await self.client.post(JOB, json={"mode": "convert"})
+        resp = await self.client.post(
+            JOB, headers=same_origin(self.client), json={"mode": "convert"}
+        )
         body = await resp.json()
         self.assertEqual(resp.status, 202, body)
         job = self.api._jobs.get(body["job"]["id"])
@@ -192,7 +196,9 @@ class TestConvertOutdated(ConvertCase):
             return result
 
         self.api._convert_one = counting
-        resp = await self.client.post(JOB, json={"mode": "convert"})
+        resp = await self.client.post(
+            JOB, headers=same_origin(self.client), json={"mode": "convert"}
+        )
         job_ids.append((await resp.json())["job"]["id"])
         job = self.api._jobs.get(job_ids[0])
         await asyncio.wait_for(job.task, WAIT)
@@ -218,11 +224,15 @@ class TestConvertOutdated(ConvertCase):
             return real(*args, **kwargs)
 
         self.api._convert_one = gated
-        resp = await self.client.post(JOB, json={"mode": "convert"})
+        resp = await self.client.post(
+            JOB, headers=same_origin(self.client), json={"mode": "convert"}
+        )
         first = (await resp.json())["job"]["id"]
         loop = asyncio.get_running_loop()
         self.assertTrue(await loop.run_in_executor(None, entered.wait, WAIT))
-        again = await self.client.post(JOB, json={"mode": "missing"})
+        again = await self.client.post(
+            JOB, headers=same_origin(self.client), json={"mode": "missing"}
+        )
         self.assertEqual(again.status, 409)
         scan = await self.client.post("/prompt_manager/jobs/scan")
         self.assertEqual(scan.status, 409)
@@ -246,7 +256,9 @@ class TestConvertOutdated(ConvertCase):
             return real(*args, **kwargs)
 
         self.api._convert_one = gated
-        resp = await self.client.post(JOB, json={"mode": "convert"})
+        resp = await self.client.post(
+            JOB, headers=same_origin(self.client), json={"mode": "convert"}
+        )
         first = (await resp.json())["job"]["id"]
         loop = asyncio.get_running_loop()
         self.assertTrue(await loop.run_in_executor(None, entered.wait, WAIT))

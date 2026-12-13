@@ -22,9 +22,11 @@ from utils import parallel
 try:
     from tests.test_api_images import make_png
     from tests.test_thumbnail_auto import WAIT, AutoThumbnailCase, _entry
+    from tests.thumbnail_roots_fixture import same_origin
 except ImportError:  # discovered with tests/ as the top-level directory
     from test_api_images import make_png
     from test_thumbnail_auto import WAIT, AutoThumbnailCase, _entry
+    from thumbnail_roots_fixture import same_origin
 
 IMAGE_THREAD = auto.POOL_PREFIX + "_"
 JOB_THREAD = parallel.JOB_THREAD_PREFIX + "_"
@@ -58,7 +60,9 @@ class ImagePoolCase(AutoThumbnailCase):
         )
 
     async def run_job(self, path, body=None):
-        response = await self.client.post(path, json=body or {})
+        response = await self.client.post(
+            path, json=body or {}, headers=same_origin(self.client)
+        )
         self.assertEqual(response.status, 202, await response.text())
         job = self.api._jobs.get((await response.json())["job"]["id"])
         await asyncio.wait_for(asyncio.shield(job.task), WAIT)
