@@ -2,10 +2,12 @@
  * Thumbnail location (#320, beyond the concept: D196–D199, approved static mock `320-mock`): where previews are kept.
  *
  * - D196 `locationBlock`: a `.setting-block` in System › Sources & scans after "Thumbnail generation": the radios
- *   "Inside each source" / "One folder", a "Folder path" field (enabled with One folder, prefilled with the folder in
- *   use or the server's `default_path`), the status line and "Review move…" (enabled when the choice differs from the
- *   location in use). Not a host draft: the Save row never saves it; the Move thumbnails job is the only writer (D4B).
- *   A refusal of the review shows in place under the field (`aria-invalid`), in the server's words.
+ *   "Inside each source" / "One folder", a "Location" select (the default folder, then each folder listed in
+ *   PROMPT_MANAGER_THUMBNAIL_ROOTS by path) and, for a listed folder, a "Folder name" field (#685: a request never
+ *   names a path; with no folder listed a hint names the variable), the status line and "Review move…" (enabled
+ *   when the choice differs from the location in use). Not a host draft: the Save row never saves it; the Move
+ *   thumbnails job is the only writer (D4B). A refusal of the review shows in place under the fields
+ *   (`aria-invalid`), in the server's words.
  * - D197 `openMoveReview`: the shared review (Move library's shape) over the server's plan
  *   (`POST /images/thumbnails/plan`): From, To, Thumbnails, Free space, Too long for Windows, Removed after the move,
  *   Left in place, Links skipped; a folder that is not the default asks for the confirmation checkbox first. "Move
@@ -15,7 +17,7 @@
  *   marker), and "Change location".
  *
  * The location comes from GET /settings' `thumbnail_location` (`{mode, path, default_path, available, problem,
- * cleanup_pending}`), read with the host settings.
+ * cleanup_pending, roots: [{id, path}], roots_env, root, name}`), read with the host settings.
  */
 import { createButton } from '../shared/toolkit/core.js';
 import { closeWorkspaceDialog, openContentDialog, openReviewDialog } from './workspace-dialogs.mjs';
@@ -35,6 +37,12 @@ export const START_FAILED = 'Move thumbnails could not start. Try again.';
 export const NOTICE_TITLE = 'The thumbnail folder is unavailable';
 const BACK = 'Originals are shown and no thumbnails are written until it is back.';
 const CHECK = 'If its drive is unplugged, connect it; Prompt Manager checks again every few seconds.';
+export const DEFAULT_ROOT = 'default';
+export const ROOTS_ENV = 'PROMPT_MANAGER_THUMBNAIL_ROOTS';
+export const ROOTS_HINT = `To keep thumbnails in another folder, list the folder that holds it in ${ROOTS_ENV} and `
+    + 'restart ComfyUI.';
+const NOT_ALLOWED = 'Originals are shown and nothing is written there.';
+const isNetworkPath = path => /^[\\/]{2}/.test(path || '');
 
 const number = value => Number(value || 0).toLocaleString('en-US');
 const isFolder = location => location?.mode === 'folder';
@@ -52,11 +60,24 @@ export function sizeText(bytes) {
 export const SUGGESTED = 'The suggested folder is next to your library; Review move… shows what happens before anything '
     + 'is copied.';
 
-/** The status line under the row; `choice` (`{mode, path}`) adds the suggestion while the default folder is chosen. */
+/** The Location select's options (`{value, label}`): the default folder, then each listed root by path. */
+export function locationOptions(location) {
+    const fallback = location?.default_path ? `Default folder, ${location.default_path}` : 'Default folder';
+    return [{ value: DEFAULT_ROOT, label: fallback },
+        ...(location?.roots ?? []).map(root => ({ value: root.id, label: root.path }))];
+}
+
+/** The plan request's `location` for the row's choice (`{mode, root, name}`): a root id and a name, never a path. */
+export function requestLocation(choice) {
+    if (choice.mode !== 'folder') return { mode: 'source' };
+    if (choice.root === DEFAULT_ROOT) return { mode: 'folder', root: DEFAULT_ROOT };
+    return { mode: 'folder', root: choice.root, name: (choice.name || '').trim() };
+}
+
+/** The status line under the row; `choice` (`{mode, root, name}`) adds the suggestion while the default is chosen. */
 export function statusText(location, choice = null) {
     if (!location) return '';
-    if (!isFolder(location) && choice?.mode === 'folder' && location.default_path
-        && choice.path?.trim() === location.default_path) {
+    if (!isFolder(location) && choice?.mode === 'folder' && location.default_path && choice.root === DEFAULT_ROOT) {
         return `Now: inside each source. ${SUGGESTED}`;
     }
     let text = isFolder(location) ? `Now: one folder, ${location.path}` : 'Now: inside each source';
@@ -72,12 +93,15 @@ export function statusText(location, choice = null) {
     return text;
 }
 
-/** Whether the row's choice (`{mode, path}`) differs from the location in use (Review move… enabled). */
+/** Whether the row's choice (`{mode, root, name}`) differs from the location in use (Review move… enabled). */
 export function choiceChanged(location, choice) {
     if (!location) return false;
     if (choice.mode !== 'folder') return isFolder(location) || Boolean(location.problem);
-    const path = (choice.path || '').trim();
-    return Boolean(path) && (!isFolder(location) || path !== location.path);
+    const root = choice.root || DEFAULT_ROOT;
+    const name = root === DEFAULT_ROOT ? null : (choice.name || '').trim();
+    if (name === '') return false;
+    if (!isFolder(location) || location.problem === 'not-allowed') return true;
+    return root !== (location.root || null) || (name !== null && name !== location.name);
 }
 
 /** The D197 review rows (`[term, value]`, a value may be `[lead, items]`) for the server's plan. */
@@ -133,6 +157,12 @@ export function noticeText(location) {
     case 'marker-mismatch': return `${where} holds another thumbnail folder. ${BACK} Use it if it is yours, or change `
         + 'the location.';
     case 'invalid': return `The thumbnail location in config.json can’t be used. ${BACK} Change the location.`;
+    case 'not-allowed': return isNetworkPath(location.path)
+        ? `${where} is a network folder, which can’t hold thumbnails. ${NOT_ALLOWED} Map the share to a drive, list a `
+            + `folder on it in ${ROOTS_ENV} and restart ComfyUI, or change the location.`
+        : `${where} is not in a folder allowed to hold thumbnails. ${NOT_ALLOWED} To keep it, list the folder that `
+            + `holds it in ${ROOTS_ENV} and restart ComfyUI; or change the location to the default folder or inside `
+            + 'each source.';
     default: return `${where} is being checked. ${BACK}`;
     }
 }
@@ -219,17 +249,27 @@ export function locationBlock({ api, store, scope, location, notify = showWorksp
     const source = radio('source', 'Inside each source', '<source>/thumbnails');
     const folder = radio('folder', 'One folder', 'one subfolder per source');
     choice.append(source.node, folder.node);
-    const pathField = el('div', undefined, 'location-path field');
-    const pathLabel = el('label', 'Folder path');
-    pathLabel.htmlFor = 'location-path';
+    const pathField = el('div', undefined, 'location-path');
+    const rootField = el('div', undefined, 'field');
+    const rootLabel = el('label', 'Location');
+    rootLabel.htmlFor = 'location-root';
+    const select = el('select');
+    select.id = 'location-root';
+    rootField.append(rootLabel, select);
+    const nameField = el('div', undefined, 'field');
+    const nameLabel = el('label', 'Folder name');
+    nameLabel.htmlFor = 'location-name';
     const input = el('input');
-    input.id = 'location-path';
+    input.id = 'location-name';
     input.autocomplete = 'off';
     input.spellcheck = false;
+    nameField.append(nameLabel, input);
+    const hint = el('p', ROOTS_HINT, 'small location-roots-hint');
+    hint.id = 'location-roots-hint';
     const problem = el('p', '', 'small location-problem');
     problem.id = 'location-problem';
     problem.setAttribute('role', 'alert');
-    pathField.append(pathLabel, input, problem);
+    pathField.append(rootField, nameField, hint, problem);
     const status = el('p', '', 'small location-status');
     status.id = 'location-status';
     status.setAttribute('role', 'status');
@@ -243,19 +283,34 @@ export function locationBlock({ api, store, scope, location, notify = showWorksp
     const setProblem = message => {
         problem.textContent = message || '';
         pathField.setAttribute('aria-invalid', String(Boolean(message)));
-        // The field itself carries the state, so a screen reader announces it with the reason.
-        if (message) {
-            input.setAttribute('aria-invalid', 'true');
-            input.setAttribute('aria-describedby', 'location-problem');
-        } else {
-            input.removeAttribute('aria-invalid');
-            input.removeAttribute('aria-describedby');
+        // The fields themselves carry the state, so a screen reader announces it with the reason.
+        for (const control of [select, input]) {
+            if (message) {
+                control.setAttribute('aria-invalid', 'true');
+                control.setAttribute('aria-describedby', 'location-problem');
+            } else {
+                control.removeAttribute('aria-invalid');
+                control.removeAttribute('aria-describedby');
+            }
         }
     };
-    const current = () => ({ mode: folder.input.checked ? 'folder' : 'source', path: input.value });
+    const fillOptions = now => {
+        const kept = select.value;
+        select.replaceChildren(...locationOptions(now).map(({ value, label: text }) => {
+            const option = el('option', text);
+            option.value = value;
+            return option;
+        }));
+        if (kept && [...select.options].some(option => option.value === kept)) select.value = kept;
+    };
+    const current = () => ({ mode: folder.input.checked ? 'folder' : 'source', root: select.value || DEFAULT_ROOT,
+        name: input.value });
     const repaintButton = () => {
         const now = location();
-        input.disabled = !folder.input.checked || !now;
+        select.disabled = !folder.input.checked || !now;
+        nameField.hidden = select.value === DEFAULT_ROOT || !select.value;
+        input.disabled = select.disabled || nameField.hidden;
+        hint.hidden = Boolean(now?.roots?.length);
         source.input.disabled = folder.input.disabled = !now;
         const changed = choiceChanged(now, current());
         status.textContent = now ? statusText(now, current()) : '';
@@ -266,25 +321,21 @@ export function locationBlock({ api, store, scope, location, notify = showWorksp
         const now = location();
         if (now && now !== shown) {
             shown = now;
+            fillOptions(now);
             (isFolder(now) ? folder : source).input.checked = true;
-            input.value = (isFolder(now) ? now.path : now.default_path) || '';
+            select.value = now.root || DEFAULT_ROOT;
+            input.value = now.name || '';
             setProblem(null);
         }
         repaintButton();
     };
-    for (const control of [source.input, folder.input]) {
-        scope.listen(control, 'change', () => {
-            if (folder.input.checked && !input.value) input.value = location()?.default_path || '';
-            setProblem(null);
-            repaintButton();
-        });
+    for (const control of [source.input, folder.input, select]) {
+        scope.listen(control, 'change', () => { setProblem(null); repaintButton(); });
     }
     scope.listen(input, 'input', () => { setProblem(null); repaintButton(); });
     scope.listen(review, 'click', async () => {
         if (review.getAttribute('aria-disabled') === 'true') return;
-        const chosen = current();
-        const body = { mode: 'move', location: chosen.mode === 'folder' ? { mode: 'folder', path: chosen.path.trim() }
-            : { mode: 'source' } };
+        const body = { mode: 'move', location: requestLocation(current()) };
         review.setAttribute('aria-disabled', 'true');
         try {
             const plan = await api.post(PLAN_URL, body, { signal: scope.signal });
@@ -300,7 +351,7 @@ export function locationBlock({ api, store, scope, location, notify = showWorksp
                 notify(busyToast(error.running ?? null));
             } else if (typeof error?.code === 'string' && error.code.startsWith('location-') && error.message) {
                 setProblem(error.message);
-                input.focus();
+                (input.disabled ? select : input).focus();
             } else {
                 notify(typeof error?.message === 'string' && error?.code ? error.message : REVIEW_FAILED);
             }
@@ -315,7 +366,7 @@ export function locationBlock({ api, store, scope, location, notify = showWorksp
         focus() {
             folder.input.checked = true;
             repaintButton();
-            input.focus();
+            select.focus();
             block.scrollIntoView?.({ block: 'center' });
         },
     };

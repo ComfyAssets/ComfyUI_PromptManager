@@ -640,11 +640,16 @@ pre.prompt-text { font: inherit; font-size: 12px; line-height: 1.75; margin-bloc
 .location-choice { display: flex; flex-wrap: wrap; gap: 8px 24px; font-size: 12px; }
 .location-choice label { display: inline-flex; gap: 6px; align-items: baseline; }
 .location-choice .small { color: var(--ca-muted); }
-.location-path { max-width: 640px; margin: 0; }
-.location-path input { width: 100%; min-width: 0; font-family: var(--ca-mono, ui-monospace, monospace); font-size: 12px; }
-.location-path input:disabled { color: var(--ca-muted); }
-.location-path[aria-invalid="true"] input { border-color: var(--red); }
-.location-problem { color: var(--red); margin-top: 6px; }
+/* #685: a listed folder (or the default) and a folder name, never a free path. */
+.location-path { max-width: 640px; margin: 0; display: flex; flex-wrap: wrap; gap: 0 12px; }
+.location-path .field { margin: 0; flex: 1 1 240px; min-width: 0; }
+.location-path .field[hidden] { display: none; }
+.location-path select, .location-path input { width: 100%; min-width: 0; font-family: var(--ca-mono, ui-monospace, monospace); font-size: 12px; }
+.location-path select:disabled, .location-path input:disabled { color: var(--ca-muted); }
+.location-path[aria-invalid="true"] select, .location-path[aria-invalid="true"] input { border-color: var(--red); }
+.location-roots-hint { flex-basis: 100%; color: var(--ca-muted); margin-top: 6px; }
+.location-roots-hint[hidden] { display: none; }
+.location-problem { flex-basis: 100%; color: var(--red); margin-top: 6px; }
 .location-problem:empty { display: none; }
 .location-status { margin: 0; overflow-wrap: anywhere; }
 .setting-block .row-actions { justify-content: flex-start; }

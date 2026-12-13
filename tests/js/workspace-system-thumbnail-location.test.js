@@ -8,10 +8,11 @@ const kindsModule = import('../../web/js/workspace/activity-kinds.mjs');
 const reviewModule = import('../../web/js/workspace/thumbnail-review.mjs');
 const libraryModule = import('../../web/js/workspace/library-location.mjs');
 
+const ROOTS = Object.freeze([{ id: 'a1b2c3d4e5f6', path: 'E:\\' + 'Fast' }, { id: '0f9e8d7c6b5a', path: '/mnt/nvme' }]);
 const SOURCE = Object.freeze({ mode: 'source', path: null, default_path: '/data/thumbnails', available: true,
-    problem: null, cleanup_pending: 0 });
+    problem: null, cleanup_pending: 0, roots: ROOTS, root: null, name: null });
 const FOLDER = Object.freeze({ mode: 'folder', path: 'E:\\Thumbnails', default_path: '/data/thumbnails',
-    available: true, problem: null, cleanup_pending: 0 });
+    available: true, problem: null, cleanup_pending: 0, roots: ROOTS, root: 'a1b2c3d4e5f6', name: 'Thumbnails' });
 
 const PLAN = Object.freeze({
     from: { mode: 'source', path: null, available: true },
@@ -36,21 +37,43 @@ test('the status line says where previews are now', async () => {
         'Now: one folder, E:\\Thumbnails · unavailable. Originals are shown.');
     assert.match(statusText({ ...SOURCE, cleanup_pending: 1 }), /Old thumbnails in 1 place wait to be removed/);
     assert.equal(statusText(undefined), '');
-    assert.match(statusText(SOURCE, { mode: 'folder', path: '/data/thumbnails' }),
+    assert.match(statusText(SOURCE, { mode: 'folder', root: 'default' }),
         /^Now: inside each source\. The suggested folder is next to your library/);
-    assert.equal(statusText(SOURCE, { mode: 'folder', path: '/other' }), 'Now: inside each source.');
+    assert.equal(statusText(SOURCE, { mode: 'folder', root: 'a1b2c3d4e5f6', name: 'x' }), 'Now: inside each source.');
 });
 
 test('Review move… is offered only for another location', async () => {
     const { choiceChanged } = await locationModule;
     assert.equal(choiceChanged(SOURCE, { mode: 'source' }), false);
-    assert.equal(choiceChanged(SOURCE, { mode: 'folder', path: ' ' }), false);
-    assert.equal(choiceChanged(SOURCE, { mode: 'folder', path: '/data/thumbnails' }), true);
-    assert.equal(choiceChanged(FOLDER, { mode: 'folder', path: 'E:\\Thumbnails' }), false);
-    assert.equal(choiceChanged(FOLDER, { mode: 'folder', path: 'F:\\Thumbs' }), true);
+    assert.equal(choiceChanged(SOURCE, { mode: 'folder', root: 'a1b2c3d4e5f6', name: ' ' }), false);
+    assert.equal(choiceChanged(SOURCE, { mode: 'folder', root: 'default' }), true);
+    assert.equal(choiceChanged(SOURCE, { mode: 'folder', root: 'a1b2c3d4e5f6', name: 'Thumbs' }), true);
+    assert.equal(choiceChanged(FOLDER, { mode: 'folder', root: 'a1b2c3d4e5f6', name: 'Thumbnails' }), false);
+    assert.equal(choiceChanged(FOLDER, { mode: 'folder', root: 'a1b2c3d4e5f6', name: 'Other' }), true);
+    assert.equal(choiceChanged(FOLDER, { mode: 'folder', root: '0f9e8d7c6b5a', name: 'Thumbnails' }), true);
+    assert.equal(choiceChanged(FOLDER, { mode: 'folder', root: 'default' }), true);
+    const atDefault = { ...FOLDER, path: '/data/thumbnails', root: 'default', name: null };
+    assert.equal(choiceChanged(atDefault, { mode: 'folder', root: 'default' }), false);
+    // A folder that is not allowed (#685): any valid choice moves away from it.
+    const refused = { ...FOLDER, available: false, problem: 'not-allowed', root: null, name: null };
+    assert.equal(choiceChanged(refused, { mode: 'folder', root: 'default' }), true);
+    assert.equal(choiceChanged(refused, { mode: 'source' }), true);
     assert.equal(choiceChanged(FOLDER, { mode: 'source' }), true);
     assert.equal(choiceChanged({ ...SOURCE, problem: 'invalid' }, { mode: 'source' }), true);
     assert.equal(choiceChanged(undefined, { mode: 'source' }), false);
+});
+
+test('the Location choices and the request never carry a path (#685)', async () => {
+    const { locationOptions, requestLocation, DEFAULT_ROOT } = await locationModule;
+    assert.deepEqual(locationOptions(SOURCE), [{ value: DEFAULT_ROOT, label: 'Default folder, /data/thumbnails' },
+        { value: 'a1b2c3d4e5f6', label: 'E:\\Fast' }, { value: '0f9e8d7c6b5a', label: '/mnt/nvme' }]);
+    assert.deepEqual(locationOptions({ ...SOURCE, default_path: null, roots: undefined }),
+        [{ value: DEFAULT_ROOT, label: 'Default folder' }]);
+    assert.deepEqual(requestLocation({ mode: 'source', root: 'x', name: 'y' }), { mode: 'source' });
+    assert.deepEqual(requestLocation({ mode: 'folder', root: DEFAULT_ROOT, name: 'ignored' }),
+        { mode: 'folder', root: DEFAULT_ROOT });
+    assert.deepEqual(requestLocation({ mode: 'folder', root: 'a1b2c3d4e5f6', name: ' Thumbs ' }),
+        { mode: 'folder', root: 'a1b2c3d4e5f6', name: 'Thumbs' });
 });
 
 test('the review lists what moves, what is removed and what stays', async () => {
@@ -95,6 +118,14 @@ test('the notice says why the folder is unavailable', async () => {
     assert.match(noticeText({ ...FOLDER, problem: 'marker-mismatch' }), /holds another thumbnail folder/);
     assert.match(noticeText({ ...FOLDER, problem: 'invalid' }), /config\.json can’t be used/);
     assert.match(noticeText({ ...FOLDER, problem: null }), /is being checked/);
+    // #685: why a folder is not allowed and how to fix it, a network folder in its own words.
+    const refused = noticeText({ ...FOLDER, path: 'D:\\Old\\thumbs', problem: 'not-allowed' });
+    assert.match(refused, /^D:\\Old\\thumbs is not in a folder allowed to hold thumbnails\. Originals are shown/);
+    assert.match(refused, /PROMPT_MANAGER_THUMBNAIL_ROOTS and restart ComfyUI; or change the location/);
+    for (const path of ['\\\\nas\\share\\thumbs', '//nas/share/thumbs']) {
+        assert.match(noticeText({ ...FOLDER, path, problem: 'not-allowed' }),
+            /is a network folder, which can’t hold thumbnails\. .*Map the share to a drive/);
+    }
 });
 
 test('sizes are written as the server writes them', async () => {
