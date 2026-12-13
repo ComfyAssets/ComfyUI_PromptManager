@@ -8,10 +8,13 @@
   when it starts.
 - A rejected folder setting and an allowed folder holding its marker are
   the same store: never "left in place".
+- Windows device names: console names and spaces before the extension.
 """
 
 import json
+import ntpath
 import os
+import posixpath
 import sys
 import unittest
 from pathlib import Path
@@ -21,7 +24,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.modules.setdefault("server", MagicMock())
 
 from py.api import preview_location as pl  # noqa: E402
-from py.api import preview_store  # noqa: E402
+from py.api import preview_store, thumbnail_roots  # noqa: E402
 from py.config import PromptManagerConfig  # noqa: E402
 
 try:
@@ -404,6 +407,38 @@ class TestTheSameStoreUnderAnotherSpelling(MoveCase):
         self.assertEqual((status, body["code"]), (400, "location-same"))
         self.assertEqual(spy.calls, [])
         self.assertEqual((actual / "thumbs" / pl.MARKER_NAME).read_bytes(), marker)
+
+
+DEVICE_NAMES = ("CONIN$", "conout$", "NUL .txt", "COM1 .jpg", "aux  .x", "LPT\u00b9 .a")
+
+
+class TestDeviceNames(unittest.TestCase):
+    """Item 6: one predicate for the name and the config checks, with a
+    fallback where ``ntpath.isreserved`` is missing."""
+
+    def assert_refused(self):
+        for name in DEVICE_NAMES:
+            with self.subTest(name=name):
+                self.assertEqual(
+                    thumbnail_roots.name_problem(name), "location-invalid-name"
+                )
+                for flavor, path in (
+                    (ntpath, "D:\\Thumbs\\" + name),
+                    (posixpath, "/mnt/" + name + "/thumbs"),
+                ):
+                    self.assertEqual(
+                        pl.form_problem(path, flavor=flavor), "location-invalid-name"
+                    )
+        for name in ("console", "nul-thumbs", "com10", "conin", "CON$"):
+            with self.subTest(allowed=name):
+                self.assertIsNone(thumbnail_roots.name_problem(name))
+
+    def test_device_names_are_refused(self):
+        self.assert_refused()
+
+    def test_without_ntpath_isreserved(self):
+        with patch.object(thumbnail_roots, "_isreserved", None):
+            self.assert_refused()
 
 
 if __name__ == "__main__":

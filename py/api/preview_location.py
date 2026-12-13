@@ -73,7 +73,6 @@ VALIDATION_TIMEOUT = 5.0
 FILE_ATTRIBUTE_REPARSE_POINT = 0x400
 
 _HASH = re.compile(r"[0-9a-f]{64}")
-_RESERVED = thumbnail_roots.RESERVED
 
 _BAD_CHARS = thumbnail_roots.BAD_CHARS
 
@@ -277,7 +276,7 @@ def form_problem(path, *, flavor=os.path):
         if not part:
             continue
         if (
-            _RESERVED.match(part)
+            thumbnail_roots.is_device_name(part)
             or part.endswith((".", " "))
             or _BAD_CHARS.search(part)
         ):

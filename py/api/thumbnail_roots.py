@@ -35,11 +35,31 @@ FILE_ATTRIBUTE_REPARSE_POINT = 0x400
 DRIVE_REMOTE = 4  # GetDriveTypeW: a mapped network drive
 
 
-# Windows device names, with the superscript digits it also reserves.
+# Windows device names, with the superscript digits and the console names
+# it also reserves; spaces before the first extension still name the device
+# (``NUL .txt``).
 RESERVED = re.compile(
-    r"^(con|prn|aux|nul|com[1-9\u00b9\u00b2\u00b3]|lpt[1-9\u00b9\u00b2\u00b3])(\..*)?$",
+    r"^(con|prn|aux|nul|conin\$|conout\$|com[1-9\u00b9\u00b2\u00b3]"
+    r"|lpt[1-9\u00b9\u00b2\u00b3]) *(\..*)?$",
     re.IGNORECASE,
 )
+# Python 3.13+: Windows' own rule, used beside ours (3.12 has none).
+_isreserved = getattr(ntpath, "isreserved", None)
+
+
+def is_device_name(name):
+    """Whether the one path component *name* names a Windows device (on
+    every OS): the name and the config checks share it."""
+    if RESERVED.match(name):
+        return True
+    if _isreserved is not None and name not in (".", ".."):
+        try:
+            return bool(_isreserved(name))
+        except (TypeError, ValueError):
+            return False
+    return False
+
+
 BAD_CHARS = re.compile(r'[<>:"|?*\x00-\x1f]')
 _SEPARATORS = ("\\", "/")
 
@@ -86,7 +106,7 @@ def name_problem(name):
         return "location-invalid-name"
     if any(separator in name for separator in _SEPARATORS):
         return "location-invalid-name"
-    if RESERVED.match(name) or name.endswith((".", " ")) or BAD_CHARS.search(name):
+    if is_device_name(name) or name.endswith((".", " ")) or BAD_CHARS.search(name):
         return "location-invalid-name"
     return None
 
