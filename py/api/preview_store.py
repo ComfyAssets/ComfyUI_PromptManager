@@ -423,8 +423,8 @@ def note_failure():
 @contextmanager
 def store_io():
     """Around a store call in folder mode: an I/O error (other than a file
-    that is not there) or a call over IO_BUDGET marks the folder
-    unreachable."""
+    that is not there, or one already there) or a call over IO_BUDGET marks
+    the folder unreachable."""
     if _parsed.mode != FOLDER_MODE:
         yield
         return
@@ -432,7 +432,11 @@ def store_io():
     try:
         yield
     except OSError as error:
-        if not isinstance(error, (FileNotFoundError, NotADirectoryError)):
+        # An answer about one path, not a failing folder: a key folder
+        # another writer already made raises FileExistsError (#685).
+        if not isinstance(
+            error, (FileNotFoundError, NotADirectoryError, FileExistsError)
+        ):
             note_failure()
         raise
     finally:

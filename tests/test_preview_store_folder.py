@@ -297,6 +297,18 @@ class TestUnavailableFolder(FolderModeCase):
         self.assertEqual(self.api.sweep_thumbnail_temps(), 0)
         self.assertTrue(stray.exists())
 
+    def test_a_key_folder_already_there_leaves_the_folder_available(self):
+        # #685 round 4 follow-up: making a key folder that another writer
+        # (or an earlier call) already made is an answer, not a store
+        # failure; it never marks the folder unreachable, so a request that
+        # comes next is not refused (the Windows 409 in the temp sweep test).
+        self.assertTrue(preview_store.stop_probe())
+        first = preview_store.ensure_store(self.output_dir, create=True)
+        again = preview_store.ensure_store(self.output_dir, create=True)
+        self.assertEqual(first, again)
+        location = preview_store.current()
+        self.assertEqual((location.available, location.problem), (True, None))
+
     async def test_a_stalled_store_call_marks_it_unreachable_and_stops_io(self):
         # Without the probe: woken by the stall, it finds this healthy folder again
         # at once, and the lookup below would rightly do store I/O.
@@ -534,7 +546,7 @@ class TestHostileMarker(FolderModeCase):
             self.assertEqual(self.api.sweep_thumbnail_temps(), 0)
             thumbnail_encode.sweep_stray_temps(self.key_folder(), min_age=0)
             resp = await self.client.post("/prompt_manager/images/clear-thumbnails")
-        self.assertEqual(resp.status, 200)
+        self.assertEqual(resp.status, 200, await resp.text())
         self.assertEqual(victim.read_bytes(), b"keep me")
 
     def test_the_temp_sweep_leaves_a_temp_the_store_does_not_own(self):
