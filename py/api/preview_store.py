@@ -244,12 +244,13 @@ def _owed_startup(parsed):
 
 
 def not_allowed_checked(parsed):
-    """*parsed* with problem ``not-allowed`` when its path is a network
-    path, from its text alone (#685): network folders are refused, the one
-    in config.json included. The full rule runs in ``_verify``."""
+    """*parsed* with problem ``not-allowed`` when its path is one the text
+    rules refuse (a network or device path, a relative spelling, a name
+    Windows cannot hold), from its text alone (#685; review 6: one status
+    for every refused form). The full rule runs in ``_verify``."""
     if parsed.mode != FOLDER_MODE or not isinstance(parsed.path, str):
         return parsed
-    if preview_location.thumbnail_roots.is_network_path(parsed.path):
+    if preview_location.form_problem(parsed.path) is not None:
         return replace(parsed, problem=NOT_ALLOWED)
     return parsed
 

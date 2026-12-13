@@ -204,13 +204,18 @@ class ThumbnailMoveRecoveryMixin:
         refused = request_refusal(request)
         if refused is not None:
             return refused
-        blocker = self._jobs.blocker(THUMBNAILS_JOB_KIND, admission="guarded")
-        if blocker is not None:
-            return busy_response(JobBusy(blocker))
-        code = await self._run_in_executor(self._recreate_folder)
+        try:
+            code = await self._folder_action(
+                "Recreate the thumbnail folder", self._recreate_folder
+            )
+        except JobBusy as busy:
+            return busy_response(busy)
         if code is not None:
             status = (
-                409 if code in ("location-has-marker", "location-not-empty") else 400
+                409
+                if code
+                in ("location-has-marker", "location-not-empty", "location-changed")
+                else 400
             )
             if code == "location-has-marker":
                 return web.json_response(
@@ -230,8 +235,15 @@ class ThumbnailMoveRecoveryMixin:
             }
         )
 
-    def _recreate_folder(self):
-        setting = preview_store.setting()
+    async def _folder_action(self, title, action):
+        """Run *action* (blocking) holding the move's admission, from its
+        first check through its publication (review 6 B1): one folder action
+        or move at a time, a second one refused with JobBusy, never queued.
+        The setting it validated goes with it to the commit."""
+        async with self._jobs.hold(THUMBNAILS_JOB_KIND, title, admission="guarded"):
+            return await self._run_in_executor(action, preview_store.setting())
+
+    def _recreate_folder(self, setting):
         if setting.mode != preview_store.FOLDER_MODE or not setting.path:
             return "location-same"
         folder = setting.path
@@ -262,16 +274,18 @@ class ThumbnailMoveRecoveryMixin:
             return "location-not-allowed"
         except OSError:
             return "location-not-writable"
-        return self._commit_location_id(marker_id)
+        return self._commit_location_id(marker_id, setting)
 
     async def adopt_thumbnail_folder(self, request):
         refused = request_refusal(request)
         if refused is not None:
             return refused
-        blocker = self._jobs.blocker(THUMBNAILS_JOB_KIND, admission="guarded")
-        if blocker is not None:
-            return busy_response(JobBusy(blocker))
-        code = await self._run_in_executor(self._adopt_folder)
+        try:
+            code = await self._folder_action(
+                "Use this thumbnail folder", self._adopt_folder
+            )
+        except JobBusy as busy:
+            return busy_response(busy)
         if code is not None:
             return _refusal(code)
         return web.json_response(
@@ -281,8 +295,7 @@ class ThumbnailMoveRecoveryMixin:
             }
         )
 
-    def _adopt_folder(self):
-        setting = preview_store.setting()
+    def _adopt_folder(self, setting):
         if setting.mode != preview_store.FOLDER_MODE or not setting.path:
             return "location-same"
         if not _may_touch(setting):
@@ -298,7 +311,7 @@ class ThumbnailMoveRecoveryMixin:
             return "location-unavailable"
         if marker is None:
             return "location-unavailable"
-        return self._commit_location_id(marker["id"])
+        return self._commit_location_id(marker["id"], setting)
 
     def _startup_rules(self, folder):
         """Every rule a folder in use must meet (served, node folder, holds a
@@ -309,32 +322,59 @@ class ThumbnailMoveRecoveryMixin:
             folder, purpose="startup", context=context
         )
 
-    def _commit_location_id(self, marker_id):
+    def _commit_location_id(self, marker_id, validated):
+        """Give the folder of the *validated* setting the id *marker_id*.
+        Under the config lock, a location that is no longer the one stored
+        is refused (``location-changed``) before anything changes; the
+        stored location is kept as it is (its cleanup list included) but for
+        the id (review 6 B1)."""
         from ..config import PromptManagerConfig
         from ..config_store import get_config_store
-
-        value = dict(preview_store.setting().to_config())
-        value["id"] = marker_id
 
         def mutate(config):
             section = config.get("thumbnails")
             if not isinstance(section, dict):
                 section = {}
+            stored = section.get("location")
+            if not _same_location(stored, validated):
+                raise _Stale()
+            value = dict(stored)
+            value["id"] = marker_id
             section["location"] = value
             config["thumbnails"] = section
             return config
 
-        def publish(_config):
+        def publish(config):
+            value = config["thumbnails"]["location"]
             PromptManagerConfig.THUMBNAIL_LOCATION = value
             preview_store.configure(value, check=False)
 
         try:
             get_config_store().commit(mutate, expected_revision=None, publish=publish)
+        except _Stale:
+            return "location-changed"
         except Exception:
             self.logger.exception("The thumbnail folder could not be saved")
             return "location-not-writable"
         preview_store.refresh()
         return None
+
+
+class _Stale(Exception):
+    """The stored location is no longer the one a folder action checked."""
+
+
+def _same_location(stored, validated):
+    """Whether the stored location (config.json) is still *validated*'s:
+    the same folder, by text, and the same marker id."""
+    if not isinstance(stored, dict) or stored.get("mode") != validated.mode:
+        return False
+    path = stored.get("path")
+    if not isinstance(path, str) or not isinstance(validated.path, str):
+        return False
+    if os.path.normcase(path) != os.path.normcase(validated.path):
+        return False
+    return stored.get("id") == validated.id
 
 
 def _may_touch(setting):

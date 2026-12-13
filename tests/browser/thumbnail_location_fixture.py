@@ -85,14 +85,22 @@ def register_thumbnail_location_commands(
         marker_id = preview_location.init_folder(str(folder), created_by_pm=True)
         if mode == "kept":  # its parent is no longer listed
             thumbnail_roots.set_roots(())
-        location = preview_store.configure(
-            {
-                "mode": "folder",
-                "path": str(folder),
-                "id": marker_id,
-                "install": "browser-tests",
-            }
-        )
+        value = {
+            "mode": "folder",
+            "path": str(folder),
+            "id": marker_id,
+            "install": "browser-tests",
+        }
+
+        def store_value(config: dict) -> dict:
+            # As a move stores it: Recreate and Use this folder commit only
+            # over the location config.json holds (#685 review 6).
+            config.setdefault("thumbnails", {})["location"] = value
+            return config
+
+        get_config_store().commit(store_value, expected_revision=None)
+        PromptManagerConfig.THUMBNAIL_LOCATION = value
+        location = preview_store.configure(value)
         return {"mode": location.mode, "available": location.available}
 
     @routes.post("/__test__/thumbnail-location")

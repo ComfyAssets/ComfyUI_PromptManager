@@ -351,7 +351,11 @@ class TestUnavailableFolder(FolderModeCase):
         release.set()
 
     async def test_an_invalid_config_value_writes_nothing_anywhere(self):
-        preview_store.configure({"mode": "folder", "path": "relative/thumbs"})
+        # A well-formed path without a marker id (a refused form such as a
+        # relative path is ``not-allowed`` since review 6).
+        preview_store.configure(
+            {"mode": "folder", "path": str(self.comfy_dir / "thumbs")}
+        )
         location = preview_store.current()
         self.assertEqual((location.available, location.problem), (False, "invalid"))
         make_png(self.output_dir / "n.png", size=(640, 480))

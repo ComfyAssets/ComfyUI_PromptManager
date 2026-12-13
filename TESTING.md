@@ -6100,9 +6100,13 @@ anywhere else. The setting is `thumbnails.location` in config.json, and only the
   that is not allowed and any path that resolves outside it. Network paths (a drive part starting with two
   separators either way, or `\\?\UNC\`) are refused from their text on every OS: in requests, roots and
   config.json. The plan, move and prune start, Recreate and Use this folder need a same-origin JSON request (403
-  `not-same-origin`, 415 `unsupported-media-type`), as "Show in folder" does. A configured folder on a network
-  share (spelling or resolved path, mapped drives included), or one that is a link or fails the form rules, is
-  `not-allowed` at startup: unavailable, originals shown, nothing read, written or removed there, Recreate and
+  `not-same-origin`, 415 `unsupported-media-type`), as "Show in folder" does. A configured folder whose text
+  the form rules refuse (network, device and relative spellings, names Windows cannot hold) is `not-allowed`
+  from its text, with no filesystem call; a spelling on a mapped drive is refused from its drive type before
+  the folder is looked at. A local spelling that resolves to a network share or a mapped drive is `not-allowed`
+  too, but only after it was resolved: the original spelling is `lstat`ed and resolved, and nothing guarantees
+  that no network contact happens through a redirected parent. A folder that is a link is `not-allowed` as well.
+  Any of these is unavailable, originals shown, nothing read, written or removed there, Recreate and
   Use this folder refused; moving away leaves it untouched, names it in the job's log and reports "the old folder
   was left in place". Tests: `tests/test_thumbnail_confinement.py` and `tests/test_thumbnail_rejected_folder.py`
   (their rejected folder is a mocked mapped drive, `on_mapped_drive`); other tests list their temp folders with
@@ -6117,7 +6121,12 @@ anywhere else. The setting is `thumbnails.location` in config.json, and only the
   recreate and adopt checks for the folder in force; a move's target never (`allowed_folder` only), so a request
   can neither name it nor return to it once the setting moved away. Moving away copies its thumbnails and removes
   nothing there (`plan.leaves_old_folder`, "the old folder was left in place"). GET /settings marks it
-  `kept: true`; System adds one line under the row. Tests: `tests/test_thumbnail_kept_folder.py`.
+  `kept: true`; System adds one line under the row. Recreate folder and Use this folder (review 6) hold the
+  move's admission (`JobRegistry.hold`, kind `thumbnails`, `guarded`) from their first check through
+  publication: a move or another folder action meanwhile is refused `409 busy`, never queued. Their commit takes
+  the setting they checked and, under the config lock, refuses one that is no longer stored
+  (`location-changed`) before changing its id, keeping the stored cleanup list. Tests:
+  `tests/test_thumbnail_kept_folder.py`.
 
   Review round 2 (#685):
   - The rule refuses a folder that is a link, junction or reparse point before following it; checks a listed root

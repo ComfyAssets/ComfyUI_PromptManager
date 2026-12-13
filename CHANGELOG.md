@@ -17,8 +17,10 @@ These changes were made at the request of the Comfy Registry security review.
 
 ### Upgrading
 
-- A custom thumbnail folder on a local drive, set under an earlier version, keeps being used with no action needed. System shows that it is outside the allowed folders; once you move away from it, it can be chosen again only after you list the folder that holds it in `PROMPT_MANAGER_THUMBNAIL_ROOTS` (the README shows how on Windows, Linux, systemd and Docker). If you did not choose that folder yourself, switch to the default folder or "Inside each source" in System › Sources & scans.
-- Only a thumbnail folder on a network share, mapped drives included, stops being used: images show their originals and System says so. Switch to the default folder or "Inside each source" in System › Sources & scans; thumbnails are then made again and the old folder is left as it is.
+- A custom thumbnail folder on a local drive, set under an earlier version, keeps being used with no action needed, as long as it still passes the checks made at every start (for example, it is not inside Prompt Manager's own folder or a folder ComfyUI serves). System shows that it is outside the allowed folders. If you did not choose that folder yourself, switch to the default folder or "Inside each source" in System › Sources & scans.
+- Once you move away from such a folder, you can choose it again only if you list the folder that holds it in `PROMPT_MANAGER_THUMBNAIL_ROOTS` (the README shows how on Windows, Linux, systemd and Docker) and its name is one the Folder name field accepts: at most 64 characters, and a name Windows can hold.
+- A thumbnail folder on a network share, mapped Windows drives included, stops being used: images show their originals and System says so. Switch to the default folder or "Inside each source"; thumbnails are then made again and the old folder is left as it is. On Linux and macOS a mounted network filesystem looks like a local folder and cannot be told apart, so a folder on one keeps being used: move it to a local folder yourself.
+- A default folder can be affected too: after Move library, the default folder under the old data folder is no longer the default. If it no longer passes the start checks, System says so; switch to the new default folder or "Inside each source".
 - New folders are chosen from the default folder or a folder listed in `PROMPT_MANAGER_THUMBNAIL_ROOTS`.
 
 ## v3.8.0 (Old pages removed, Tag cleanup, AVIF)
