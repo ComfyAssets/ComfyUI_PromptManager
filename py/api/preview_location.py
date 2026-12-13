@@ -369,8 +369,10 @@ def allowed_folder(path, *, roots=None, default=library_location._UNSET):
     (form, network and device spellings, a listed parent): anything else is
     refused without touching the filesystem. Only then are root and folder
     resolved with ``os.path.realpath``: the result must stay directly inside
-    the root (``commonpath``) under the same name, so a link swapped in for
-    the folder is refused.
+    the resolved root (``commonpath``) under the same name, so a link swapped
+    in for the folder is refused, and so is anything that resolves to another
+    place (a network path included). A root on a mapped drive resolves to its
+    share on Windows; the folder then resolves inside that same share.
     """
     if not isinstance(path, str) or form_problem(path) is not None:
         return None
@@ -390,10 +392,11 @@ def allowed_folder(path, *, roots=None, default=library_location._UNSET):
     if root is None:
         return None
     resolved = os.path.realpath(absolute)
-    if form_problem(resolved) is not None:
-        return None  # became a network or device path once resolved
     folded_root, folded = _folded(root.path), _folded(resolved)
-    if os.path.commonpath([folded_root, folded]) != folded_root:
+    try:
+        if os.path.commonpath([folded_root, folded]) != folded_root:
+            return None
+    except ValueError:  # another drive
         return None
     if os.path.dirname(folded) != folded_root:
         return None
@@ -404,8 +407,9 @@ def allowed_folder(path, *, roots=None, default=library_location._UNSET):
 
 def folder_for_request(location, *, roots=None, default=library_location._UNSET):
     """The folder a request's ``{"mode": "folder", "root", "name"}`` names,
-    built here from the root's resolved path; None for anything else (a
-    ``path``, an unknown root id, a bad name). No filesystem access."""
+    built here from the root as the operator spelled it (``allowed_folder``
+    resolves it); None for anything else (a ``path``, an unknown root id, a
+    bad name). No filesystem access."""
     if not isinstance(location, dict) or "path" in location:
         return None
     root_value, name = location.get("root"), location.get("name")
@@ -419,7 +423,7 @@ def folder_for_request(location, *, roots=None, default=library_location._UNSET)
     root = thumbnail_roots.find_root(root_value, listed)
     if root is None or thumbnail_roots.name_problem(name) is not None:
         return None
-    return os.path.join(root.path, name)
+    return os.path.join(root.spelling, name)
 
 
 def describe_folder(path, *, roots=None, default=library_location._UNSET):

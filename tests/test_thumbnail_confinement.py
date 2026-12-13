@@ -230,6 +230,24 @@ class TestTheRule(TempCase):
             with self.subTest(target=target):
                 self.assertIsNone(pl.allowed_folder(link))
 
+    @unittest.skipUnless(hasattr(os, "symlink"), "needs symlinks")
+    def test_a_root_that_resolves_elsewhere_keeps_its_spelling(self):
+        # As a mapped drive resolves to its share on Windows: the folder is
+        # built from the spelling and must resolve inside the resolved root.
+        real = os.path.join(self.base, "real")
+        os.makedirs(os.path.join(real, "root"))
+        alias = os.path.join(self.base, "alias")
+        try:
+            os.symlink(real, alias, target_is_directory=True)
+        except OSError:
+            self.skipTest("symlinks not permitted")
+        (root,) = allow_thumbnail_parents(self, os.path.join(alias, "root"))
+        self.assertEqual(root.path, os.path.join(real, "root"))
+        built = pl.folder_for_request({"mode": "folder", "root": root.id, "name": "t"})
+        self.assertEqual(built, os.path.join(alias, "root", "t"))
+        self.assertEqual(pl.allowed_folder(built), os.path.join(real, "root", "t"))
+        self.assertEqual(pl.describe_folder(built), (root.id, "t"))
+
     def test_a_request_location_is_built_from_a_root_id_and_a_name(self):
         root = self.roots[0]
         self.assertEqual(
@@ -409,10 +427,10 @@ class TestRequestsNeverNameTheFolder(ConfinedMoveCase):
                 bodies.append(body)
         self.assertEqual(len({json.dumps(body) for body in bodies}), 1)
 
-    async def test_a_folder_in_a_root_is_planned_at_its_resolved_path(self):
+    async def test_a_folder_in_a_root_is_planned_at_the_path_built_from_it(self):
         status, plan = await self.plan(self.at(self.folder))
         self.assertEqual(status, 200, plan)
-        self.assertEqual(plan["to"]["path"], os.path.realpath(self.folder))
+        self.assertEqual(plan["to"]["path"], str(self.folder))
         self.assertFalse(self.folder.exists())
 
     async def test_the_default_folder_is_planned_by_name(self):
@@ -558,7 +576,7 @@ class TestSettingsPayload(ConfinedMoveCase):
         resp = await self.client.get("/prompt_manager/settings")
         payload = (await resp.json())["thumbnail_location"]
         self.assertEqual(
-            payload["roots"], [{"id": r.id, "path": r.path} for r in self.roots]
+            payload["roots"], [{"id": r.id, "path": r.spelling} for r in self.roots]
         )
         self.assertEqual(payload["roots_env"], thumbnail_roots.ROOTS_ENV)
         self.assertEqual(

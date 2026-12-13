@@ -178,7 +178,8 @@ def _roots_payload(location):
     if location.path and location.problem != preview_store.NOT_ALLOWED:
         root, name = preview_location.describe_folder(location.path)
     return {
-        "roots": [{"id": r.id, "path": r.path} for r in thumbnail_roots.roots()],
+        # As the operator listed them: the folder is built from this spelling.
+        "roots": [{"id": r.id, "path": r.spelling} for r in thumbnail_roots.roots()],
         "roots_env": thumbnail_roots.ROOTS_ENV,
         "root": root,
         "name": name,

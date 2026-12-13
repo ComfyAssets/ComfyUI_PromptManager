@@ -6,10 +6,10 @@ is the default folder or one folder directly inside a listed root; a request
 names a root by its id and a folder name, never a path
 (``preview_location.allowed_folder`` decides).
 
-A listed root is usable when it is an absolute local path (no network or
-device form), exists as a real folder (not a link) and resolves with
-``os.path.realpath``. The list is read once, on first use; an unusable entry
-is logged then and ignored.
+A listed root is usable when it is spelled as an absolute local or mapped
+drive path (no network or device form), exists as a real folder (not a
+link) and resolves with ``os.path.realpath``. The list is read once, on
+first use; an unusable entry is logged then and ignored.
 
 This module imports nothing of the package, so the rules in
 ``preview_location`` can use it.
@@ -113,9 +113,9 @@ def _root_problem(entry):
             return "not a folder"
     except (OSError, ValueError):
         return "not an existing folder"
-    resolved = os.path.realpath(entry)
-    if is_network_path(resolved) or is_device_path(resolved):
-        return "a network path once resolved"
+    # A mapped drive resolves to its share on Windows: that is the operator's
+    # choice, so the resolved form is not checked here. A thumbnail folder
+    # must then resolve inside it (preview_location.allowed_folder).
     return None
 
 

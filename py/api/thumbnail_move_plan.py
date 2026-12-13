@@ -207,6 +207,9 @@ class MovePlan:
     unlisted: list  # (key, store path, scan)
     needs_bytes: int
     confirm_required: bool
+    # The target folder resolved when it was reviewed (#685): the start
+    # checks that it still resolves there.
+    target_resolved: str | None = None
 
     @property
     def to_folder(self):
@@ -321,7 +324,7 @@ class ThumbnailMovePlanMixin:
         old = preview_store.setting()
         location = preview_store.current()
         install = old.install or str(uuid.uuid4())
-        target_path = None
+        target_path = resolved = None
         default = preview_location.default_folder()
         if target["mode"] == preview_store.FOLDER_MODE:
             # The server builds the folder from the root id and name, and
@@ -332,11 +335,11 @@ class ThumbnailMovePlanMixin:
                 return "location-not-allowed"
             context = self._thumbnail_location_context()
             code = preview_location.location_problem(
-                resolved, purpose="move", context=context
+                built, purpose="move", context=context
             )
             if code is not None:
                 return code
-            target_path = resolved
+            target_path = os.path.abspath(built)
         elif old.mode == preview_store.SOURCE_MODE and not old.problem:
             return "location-same"
         target_default = bool(default) and os.path.normcase(
@@ -412,6 +415,7 @@ class ThumbnailMovePlanMixin:
             unlisted=unlisted,
             needs_bytes=needs,
             confirm_required=bool(target_path) and not target_default,
+            target_resolved=resolved if target_path else None,
         )
         return plan, self._plan_payload(plan, location)
 

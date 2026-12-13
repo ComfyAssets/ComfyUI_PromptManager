@@ -111,8 +111,8 @@ def register_thumbnail_location_commands(
         return {
             "folder": previews,
             "folder_exists": folder.exists() or default.exists() or custom.exists(),
-            "custom_path": str(Path(listed[0].path) / custom.name),
-            "custom_root": listed[0].path,
+            "custom_path": str(Path(listed[0].spelling) / custom.name),
+            "custom_root": listed[0].spelling,
             "custom_name": custom.name,
             "source_thumbnails": any(
                 (Path(source) / "thumbnails").exists() for source in sources

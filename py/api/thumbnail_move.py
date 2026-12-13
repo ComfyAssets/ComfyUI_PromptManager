@@ -70,7 +70,9 @@ class ThumbnailMoveMixin:
             return 409, "plan-stale"
         if plan.confirm_required and body.get("confirmed") is not True:
             return 400, "confirmation-required"
-        if plan.to_folder and not target_still_allowed(plan.target["path"]):
+        if plan.to_folder and not target_still_allowed(
+            plan.target["path"], plan.target_resolved
+        ):
             # Checked again: the filesystem may have changed since the review
             # (a link swapped in for the folder, #685).
             return 400, "location-not-allowed"
@@ -621,11 +623,13 @@ def _created_within(plan, folder):
     return folder  # not a store folder: refused by the helper
 
 
-def target_still_allowed(path):
-    """The reviewed target folder is still allowed and resolves to itself
-    (no link swapped in since the review); no filesystem access when not."""
+def target_still_allowed(path, reviewed):
+    """The reviewed target folder is still allowed and resolves where it did
+    at the review (no link swapped in since); no filesystem access when not."""
     resolved = preview_location.allowed_folder(path)
-    if resolved is None or os.path.normcase(resolved) != os.path.normcase(path):
+    if resolved is None or reviewed is None:
+        return False
+    if os.path.normcase(resolved) != os.path.normcase(reviewed):
         return False
     try:
         return not preview_location.is_link_like(path)

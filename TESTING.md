@@ -6091,7 +6091,9 @@ anywhere else. The setting is `thumbnails.location` in config.json, and only the
   that is not a link or a network path, with an id that is a short hash of its resolved path). The server builds the
   path, and `preview_location.allowed_folder` is the one rule: the default folder, or one folder directly inside a
   root, checked by text first and then resolved with `realpath` (`commonpath` and the same parent and name, so a
-  link in place of the folder is refused). A `path`, an unknown root id or a bad name answers 400
+  link in place of the folder is refused). The folder is built and stored from the root as listed, so a root on a
+  mapped drive (which `realpath` turns into its share on Windows) keeps its drive spelling, and the folder must
+  resolve inside the resolved root. A `path`, an unknown root id or a bad name answers 400
   `location-not-allowed` before any filesystem call, with the same body whatever is at that path; the detailed codes
   and `exists` come back only for an allowed folder. The move's start checks the folder again (a link swapped in
   after the review fails). The marker writers, the write probe and the move's file helpers (`copy_one`,
