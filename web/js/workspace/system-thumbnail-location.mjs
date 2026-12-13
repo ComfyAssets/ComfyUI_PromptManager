@@ -42,6 +42,9 @@ export const ROOTS_ENV = 'PROMPT_MANAGER_THUMBNAIL_ROOTS';
 export const ROOTS_HINT = `To keep thumbnails in another folder, list the folder that holds it in ${ROOTS_ENV} and `
     + 'restart ComfyUI.';
 const NOT_ALLOWED = 'Originals are shown and nothing is written there.';
+/** The line for a custom folder set under an earlier version (`kept`, #685): outside the allowed folders, in use. */
+export const KEPT = `It is outside the allowed folders and keeps working. To choose it again after moving away, list `
+    + `the folder that holds it in ${ROOTS_ENV} and restart ComfyUI.`;
 export const LEFT_IN_PLACE = 'Nothing. The old folder is not an allowed folder, so it is left in place as it is.';
 export const SECURITY = 'A security update limits where thumbnails may be kept.';
 const isNetworkPath = path => /^[\\/]{2}/.test(path || '');
@@ -85,6 +88,7 @@ export function statusText(location, choice = null) {
     let text = isFolder(location) ? `Now: one folder, ${location.path}` : 'Now: inside each source';
     if (isFolder(location) && location.available === false) return `${text} · unavailable. Originals are shown.`;
     text += '.';
+    if (isFolder(location) && location.kept) text += ` ${KEPT}`;
     if (isFolder(location) && location.path && location.path === location.default_path) {
         text += ' Using the default folder next to your library.';
     }
@@ -167,10 +171,9 @@ export function noticeText(location) {
     case 'not-allowed': return isNetworkPath(location.path)
         ? `${where} is on a network share. ${SECURITY} ${NOT_ALLOWED} Thumbnails can’t be kept on a network share: `
             + 'change the location to the default folder or inside each source.'
-        : `${where} is not in a folder allowed to hold thumbnails. ${SECURITY} ${NOT_ALLOWED} If the folder is `
-            + `otherwise fine, list the folder that holds it in ${ROOTS_ENV} and restart ComfyUI. That cannot help a `
-            + 'folder that is a link, one on a network share (mapped drives included) or one whose name is longer than '
-            + '64 characters: change the location to the default folder or inside each source.';
+        : `${where} can’t hold thumbnails: it is a link, on a network share (mapped drives included) or not a `
+            + `plain local folder. ${SECURITY} ${NOT_ALLOWED} Change the location to the default folder or inside `
+            + 'each source.';
     default: return `${where} is being checked. ${BACK}`;
     }
 }

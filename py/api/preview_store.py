@@ -79,6 +79,11 @@ _verified = False
 AWAITING_STARTUP = object()
 _startup = None
 _problem = None
+# Which ``configure`` put the setting in force (round 7): the kept-folder
+# record of ``preview_location`` belongs to one epoch, so a check still
+# running for a replaced setting records nothing usable.
+_epoch = 0
+_epochs = 0
 # The newest check whose answer was published.
 _published_order = 0
 _keys = {}
@@ -142,6 +147,12 @@ def configure(value, *, context=None, check=True, verify=True):
     started before lands.
     """
     global _parsed, _available, _problem, _generation, _verified, _startup
+    global _epoch, _epochs
+    # A kept folder is only ever the one put in force here (round 7).
+    with _state_lock:
+        _epochs += 1
+        epoch = _epochs
+    preview_location.forget_kept()
     parsed = not_allowed_checked(preview_location.parse_location(value))
     verified = False
     startup = None
@@ -150,7 +161,7 @@ def configure(value, *, context=None, check=True, verify=True):
         # and a check that does not finish is tried again (round 4).
         startup = context if verify else AWAITING_STARTUP
     if parsed.mode == FOLDER_MODE and parsed.problem is None and verify:
-        parsed, verified = _verify(parsed)
+        parsed, verified = _verify(parsed, epoch)
     problem = parsed.problem
     if not verified and problem is None and parsed.mode == FOLDER_MODE:
         problem = "unreachable" if verify else None
@@ -163,6 +174,7 @@ def configure(value, *, context=None, check=True, verify=True):
     with write_lock:
         with _state_lock:
             _parsed = parsed
+            _epoch = epoch
             _available = parsed.mode == SOURCE_MODE
             _problem = problem if parsed.mode == FOLDER_MODE else None
             _verified = verified
@@ -233,9 +245,8 @@ def _owed_startup(parsed):
 
 def not_allowed_checked(parsed):
     """*parsed* with problem ``not-allowed`` when its path is a network
-    path, from its text alone (#685): config.json was written by a move any
-    caller could steer, so it is not trusted. The full rule runs in
-    ``_verify``."""
+    path, from its text alone (#685): network folders are refused, the one
+    in config.json included. The full rule runs in ``_verify``."""
     if parsed.mode != FOLDER_MODE or not isinstance(parsed.path, str):
         return parsed
     if preview_location.thumbnail_roots.is_network_path(parsed.path):
@@ -243,7 +254,14 @@ def not_allowed_checked(parsed):
     return parsed
 
 
-def _verify(parsed):
+def epoch():
+    """The newest epoch (see ``_epoch``): the setting being put in force by
+    ``configure``, or the one in force. Kept-folder records of an older
+    epoch never count."""
+    return _epochs
+
+
+def _verify(parsed, epoch_now):
     """``(parsed, verified)``: the folder in *parsed* checked against the
     allowed folders on a bounded worker. Not allowed: problem
     ``not-allowed``, so nothing is ever read, written or removed there and
@@ -256,13 +274,30 @@ def _verify(parsed):
         )
     except (TimeoutError, OSError):
         return parsed, False
-    if resolved is None:
-        # The rule's own answer (review 4): a listed root that could not be
-        # looked at is an outage the probe retries, never latched.
-        if reason:
-            return parsed, False
+    # The rule's own answer (review 4): a listed root that could not be
+    # looked at is an outage the probe retries, never latched.
+    if resolved is None and reason:
+        return parsed, False
+    # A local folder from config.json keeps working (maintainer ruling
+    # 2026-12-13, round 7): no request can store a path any more. One that
+    # was allowed at its first check and is not now is never kept.
+    try:
+        settled = preview_location._timed(
+            lambda: preview_location.settle_in_force(parsed.path, resolved, epoch_now),
+            IO_BUDGET,
+        )
+    except (TimeoutError, OSError):
+        return parsed, False
+    if settled is None:
         return replace(parsed, problem=NOT_ALLOWED), False
     return parsed, True
+
+
+def is_kept():
+    """Whether the folder in force is the kept folder: trusted, but outside
+    the default and the listed roots (#685 round 7)."""
+    trusted = trusted_folder()
+    return bool(trusted) and preview_location.is_kept_spelling(trusted)
 
 
 def trusted_folder():
@@ -334,7 +369,11 @@ def _verify_in_force(parsed):
     """Apply the allowed-folder rule to the setting in force (the probe, or
     a check after the package's text-only import); True when it passed."""
     global _parsed, _available, _problem, _verified
-    checked, verified = _verify(parsed)
+    with _state_lock:
+        if _parsed is not parsed:
+            return False  # the setting changed already
+        epoch_now = _epoch
+    checked, verified = _verify(parsed, epoch_now)
     with _state_lock:
         if _parsed is not parsed:
             return False  # the setting changed meanwhile

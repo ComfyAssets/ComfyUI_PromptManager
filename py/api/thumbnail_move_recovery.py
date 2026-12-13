@@ -342,7 +342,7 @@ def _may_touch(setting):
     and never a folder in use that was found not allowed (nothing looked at)."""
     if setting.problem == preview_store.NOT_ALLOWED:
         return False
-    return preview_location.allowed_folder(setting.path) is not None
+    return preview_location.usable_folder(setting.path) is not None
 
 
 def _linked_store(store, root):

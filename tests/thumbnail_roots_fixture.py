@@ -8,6 +8,7 @@ force before are restored when the test ends.
 
 import os
 import sys
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -31,3 +32,19 @@ def allow_thumbnail_parents(case, *parents):
 def same_origin(client):
     """The headers of a request from the server's own page (#685)."""
     return {"Origin": str(client.make_url("/")).rstrip("/")}
+
+
+def on_mapped_drive(case, folder):
+    """Report *folder* (that folder exactly) as on a mapped network drive
+    until *case* ends: refused from its drive type, never looked at."""
+    folded = os.path.normcase(os.path.abspath(folder))
+    real = thumbnail_roots.is_remote_drive
+
+    def remote(path):
+        if os.path.normcase(os.path.abspath(path)) == folded:
+            return True
+        return real(path)
+
+    patcher = patch.object(thumbnail_roots, "is_remote_drive", remote)
+    patcher.start()
+    case.addCleanup(patcher.stop)

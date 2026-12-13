@@ -33,11 +33,11 @@ from py.config import PromptManagerConfig  # noqa: E402
 try:
     from tests.test_api_images import make_png
     from tests.test_thumbnail_move import PLAN, START, MoveCase
-    from tests.thumbnail_roots_fixture import roots_for, same_origin
+    from tests.thumbnail_roots_fixture import on_mapped_drive, roots_for, same_origin
 except ImportError:  # discovered with tests/ as the top-level directory
     from test_api_images import make_png
     from test_thumbnail_move import PLAN, START, MoveCase
-    from thumbnail_roots_fixture import roots_for, same_origin
+    from thumbnail_roots_fixture import on_mapped_drive, roots_for, same_origin
 
 WAIT = 10.0
 WATCHED = (
@@ -101,7 +101,11 @@ class PathSpy:
 
 
 class LegacyCase(MoveCase):
-    """A 3.8.0 move left the thumbnail folder outside the allowed folders."""
+    """A 3.8.0 move left the thumbnail folder outside the allowed folders.
+    With *network*, that folder is on a mapped network drive: refused, not
+    kept (#685 round 7: a local one keeps working)."""
+
+    network = False
 
     async def asyncSetUp(self):
         await super().asyncSetUp()
@@ -118,6 +122,8 @@ class LegacyCase(MoveCase):
             "cleanup": [{"from": "folder", "folder": str(self.legacy), "stores": []}],
         }
         self.default = Path(pl.default_folder())
+        if self.network:  # after it was written, as a 3.8.0 move did
+            on_mapped_drive(self, self.legacy)
 
     def use_legacy(self):
         from py.config_store import get_config_store
@@ -134,7 +140,9 @@ class LegacyCase(MoveCase):
 
 
 class TestNothingTouchesARejectedFolder(LegacyCase):
-    """Review blocker 1 (round 2 item 1)."""
+    """Review blocker 1 (round 2 item 1), for a network folder (round 7)."""
+
+    network = True
 
     async def assert_untouched_move(self, target):
         with PathSpy(self.legacy) as spy:
@@ -362,7 +370,8 @@ class TestAValidFolderSurvivesStartup(MoveCase):
                 location = self.start_with(folder)
                 self.assertEqual((location.available, location.problem), (True, None))
 
-    def test_an_unlisted_folder_is_not_allowed(self):
+    def test_an_unlisted_local_folder_is_kept(self):
+        """Round 7: it keeps working (it was refused before the ruling)."""
         legacy = Path(self.tmpdir) / "legacy" / "thumbs"
         legacy.mkdir(parents=True)
         with patch.object(thumbnail_roots, "_roots", roots_for(legacy.parent)):
@@ -374,12 +383,28 @@ class TestAValidFolderSurvivesStartup(MoveCase):
         ):
             self.api.use_preview_location()
             location = self.api.start_preview_location()
+        self.assertEqual((location.available, location.problem), (True, None))
+        self.assertTrue(preview_store.is_kept())
+
+    def test_an_unlisted_network_folder_is_not_allowed(self):
+        legacy = Path(self.tmpdir) / "legacy" / "thumbs"
+        legacy.mkdir(parents=True)
+        on_mapped_drive(self, legacy)
+        value = {"mode": "folder", "path": str(legacy), "id": "x"}
+        with (
+            patch.object(PromptManagerConfig, "THUMBNAIL_LOCATION", value),
+            patch.object(preview_store._probe, "start"),
+        ):
+            self.api.use_preview_location()
+            location = self.api.start_preview_location()
         self.assertEqual((location.available, location.problem), (False, "not-allowed"))
 
 
 class TestOtherValidatorsNeverLookAtIt(LegacyCase):
     """Round 3 item 2: source checks, source settings and Move library
-    compare with a rejected folder by text alone."""
+    compare with a rejected (network) folder by text alone."""
+
+    network = True
 
     async def test_source_and_library_checks_read_nothing_of_it(self):
         from py.api import library_location, sources

@@ -227,6 +227,7 @@
     "thumbnail_location.available",
     "thumbnail_location.cleanup_pending",
     "thumbnail_location.default_path",
+    "thumbnail_location.kept",
     "thumbnail_location.mode",
     "thumbnail_location.name",
     "thumbnail_location.path",

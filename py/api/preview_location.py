@@ -602,10 +602,125 @@ def describe_folder(path, *, roots=None, default=library_location._UNSET):
     return root.id, os.path.basename(absolute)
 
 
+# The kept folder (#685 round 7, maintainer ruling 2026-12-13): a local
+# folder already in config.json that is not allowed keeps working. The
+# setting in force is recorded at its first check, never a request's value:
+# its folded spelling, where it resolved, and whether it was kept (an
+# allowed folder that stops being allowed later is never kept). Records are
+# kept per setting epoch (``preview_store.epoch``), and only the one in
+# force counts, so a check still running for a setting that was replaced
+# records nothing usable.
+_kept_lock = threading.Lock()
+_records = {}
+
+
+def _keepable(path):
+    """Where *path* resolves when it may be kept, else None: a local path
+    whose text passes the form rules, that is no network share or mapped
+    drive (spelling and resolved path) and is no link itself. The drive type
+    and the text are checked before the folder is looked at."""
+    if not isinstance(path, str) or form_problem(path) is not None:
+        return None
+    absolute = os.path.abspath(path)
+    if thumbnail_roots.is_remote_drive(absolute) or _linked(absolute):
+        return None
+    resolved = os.path.realpath(absolute)
+    if thumbnail_roots.on_network_share(absolute, resolved):
+        return None
+    return resolved
+
+
+def _in_force():
+    """The epoch of the setting in force, imported late: ``preview_store``
+    imports this module."""
+    from . import preview_store
+
+    return preview_store.epoch()
+
+
+def _record(owner=None):
+    """``(spelling, resolved, kept)`` recorded for the epoch *owner* (the
+    one in force by default), else None."""
+    owner = _in_force() if owner is None else owner
+    with _kept_lock:
+        return _records.get(owner)
+
+
+def settle_in_force(path, allowed, owner):
+    """Where the folder of the setting of epoch *owner* (``preview_store``
+    only; its
+    *path* comes from config.json) may be used, given *allowed*, its
+    ``allowed_folder`` answer; None when it may not. Its first check records
+    it: an allowed folder as allowed, a local folder that is not as the kept
+    folder. Later checks keep that verdict, and a kept folder must keep
+    resolving where it did."""
+    spelled = _folded(os.path.abspath(path))
+    record = _record(owner)
+    if record is not None and record[0] == spelled:
+        if allowed is not None:
+            if record[2]:  # allowed now: judged by the rule from now on
+                _store(owner, spelled, allowed, False)
+            return allowed
+        return _kept_answer(path, record)
+    if allowed is not None:
+        resolved, kept = allowed, False
+    else:
+        resolved, kept = _keepable(path), True
+        if resolved is None:
+            return None
+    _store(owner, spelled, resolved, kept)
+    return resolved
+
+
+def _store(owner, spelled, resolved, kept):
+    with _kept_lock:
+        _records[owner] = (spelled, resolved, kept)
+
+
+def forget_kept():
+    """Nothing recorded from now on (the setting in force changes)."""
+    with _kept_lock:
+        _records.clear()
+
+
+def is_kept_spelling(path):
+    """Whether *path* spells the kept folder in force, by text alone."""
+    record = _record()
+    if record is None or not record[2] or not isinstance(path, str):
+        return False
+    return _folded(os.path.abspath(path)) == record[0]
+
+
+def _kept_answer(path, record):
+    if not record[2] or _folded(os.path.abspath(path)) != record[0]:
+        return None
+    resolved = _keepable(path)
+    if resolved is None or _folded(resolved) != _folded(record[1]):
+        return None
+    return resolved
+
+
+def kept_folder(path):
+    """The resolved kept folder in force when *path* spells it and it still
+    resolves where it did when it was put in force, else None."""
+    record = _record()
+    if record is None or not isinstance(path, str):
+        return None
+    return _kept_answer(path, record)
+
+
+def usable_folder(path):
+    """The resolved *path* when thumbnails may be read and written there:
+    an allowed folder, or the kept folder in force. Deleting in a folder
+    being moved away from still needs ``allowed_folder``."""
+    return allowed_folder(path) or kept_folder(path)
+
+
 def require_allowed(folder):
     """The resolved *folder*; raises NotAllowed when it may not hold
-    thumbnails (the second line of defense of every writer)."""
-    resolved = allowed_folder(folder)
+    thumbnails (the second line of defense of every writer): an allowed
+    folder or the kept folder in force (``usable_folder``)."""
+    resolved = usable_folder(folder)
     if resolved is None:
         raise NotAllowed("not an allowed thumbnail folder")
     return resolved
@@ -1054,7 +1169,7 @@ def _served(path, context):
 def _probe_write(path):
     """Create and delete a probe file in *path*; False when refused (and
     for a folder that may not hold thumbnails)."""
-    if allowed_folder(path) is None:
+    if usable_folder(path) is None:
         return False
     probe = os.path.join(path, f".pm-probe-{uuid.uuid4().hex}.tmp")
     try:
@@ -1111,7 +1226,9 @@ def _checked_problem(path, purpose, context, default):
         resolved = allowed_folder(
             path, roots=context.allowed_roots, default=context.default_path
         )
-        if resolved is None:
+        # The kept folder in force passes for its own checks (startup,
+        # recreate), never as a move's target (#685 round 7).
+        if resolved is None and (purpose == "move" or kept_folder(path) is None):
             return "location-not-allowed"
     return _filesystem_problem(path, purpose, context, default)
 

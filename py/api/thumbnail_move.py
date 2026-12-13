@@ -257,8 +257,14 @@ class ThumbnailMoveMixin:
             )
             return
         await self._remove_old_copies(job, plan)
-        left_old = plan.from_folder and not plan.old_trusted
-        if left_old:
+        left_old = plan.leaves_old_folder
+        if left_old and plan.old_kept:
+            job.log_line(
+                f"The old thumbnail folder {plan.old.path} was left as it is: it "
+                "is outside the allowed thumbnail folders, so nothing is removed "
+                "there."
+            )
+        elif left_old:
             job.log_line(
                 f"The old thumbnail folder {plan.old.path} was left as it is: it "
                 "is not an allowed thumbnail folder. Its thumbnails are made "
@@ -433,10 +439,11 @@ class ThumbnailMoveMixin:
         from ..config import PromptManagerConfig
         from ..config_store import get_config_store
 
-        old_allowed = plan.from_folder and plan.old_trusted
+        old_allowed = plan.from_folder and not plan.leaves_old_folder
         entry = {
             "from": plan.old.mode,
-            # A folder that may not hold thumbnails is left as it is (#685).
+            # A folder that may not hold thumbnails, or the kept folder, is
+            # left as it is (#685).
             "folder": plan.old.path if old_allowed else None,
             "stores": [s.old_store for s in plan.sources if s.old_store],
             "drop_keys": self._old_keys_to_drop(plan),

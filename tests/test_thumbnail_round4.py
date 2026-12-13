@@ -32,12 +32,16 @@ from py.config import PromptManagerConfig  # noqa: E402
 try:
     from tests.test_api_images import make_png
     from tests.test_thumbnail_move import START, MoveCase
-    from tests.test_thumbnail_rejected_folder import LegacyCase, PathSpy
+    from tests.test_thumbnail_rejected_folder import (
+        LegacyCase,
+        PathSpy,
+        on_mapped_drive,
+    )
     from tests.thumbnail_roots_fixture import allow_thumbnail_parents
 except ImportError:  # discovered with tests/ as the top-level directory
     from test_api_images import make_png
     from test_thumbnail_move import START, MoveCase
-    from test_thumbnail_rejected_folder import LegacyCase, PathSpy
+    from test_thumbnail_rejected_folder import LegacyCase, PathSpy, on_mapped_drive
     from thumbnail_roots_fixture import allow_thumbnail_parents
 
 needs_symlinks = unittest.skipUnless(hasattr(os, "symlink"), "needs symlinks")
@@ -475,6 +479,8 @@ class TestTheSameStoreUnderAnotherSpelling(MoveCase):
         self.roots = allow_thumbnail_parents(self, self.tmpdir, self.output_dir, actual)
         marker_id = pl.init_folder(str(actual / "thumbs"), created_by_pm=True)
         rejected = alias / "cache" / "thumbs"
+        # Round 7: a local one is kept; this one is on a network drive.
+        on_mapped_drive(self, rejected)
         value = {"mode": "folder", "path": str(rejected), "id": marker_id}
         patcher = patch.object(PromptManagerConfig, "THUMBNAIL_LOCATION", value)
         patcher.start()
@@ -498,6 +504,30 @@ class TestTheSameStoreUnderAnotherSpelling(MoveCase):
         self.assertEqual((actual / "thumbs" / pl.MARKER_NAME).read_bytes(), marker)
         # Review 4: the ids are compared before the write probe runs.
         self.assertEqual(probes, [])
+
+    @needs_symlinks
+    async def test_a_kept_folder_is_refused_as_the_same_store(self):
+        """Round 7: the kept folder, through a linked parent, is the same
+        store as the allowed folder it resolves to."""
+        actual = Path(self.tmpdir) / "actual" / "cache"
+        (actual / "thumbs").mkdir(parents=True)
+        alias = Path(self.tmpdir) / "alias"
+        link_dir(self, alias, Path(self.tmpdir) / "actual")
+        self.roots = allow_thumbnail_parents(self, self.tmpdir, self.output_dir, actual)
+        marker_id = pl.init_folder(str(actual / "thumbs"), created_by_pm=True)
+        kept = alias / "cache" / "thumbs"
+        value = {"mode": "folder", "path": str(kept), "id": marker_id}
+        patcher = patch.object(PromptManagerConfig, "THUMBNAIL_LOCATION", value)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        with patch.object(preview_store._probe, "start"):
+            self.api.use_preview_location()
+            location = self.api.start_preview_location()
+        self.assertEqual((location.available, location.problem), (True, None))
+        marker = (actual / "thumbs" / pl.MARKER_NAME).read_bytes()
+        status, body = await self.plan(self.at(actual / "thumbs"))
+        self.assertEqual((status, body["code"]), (400, "location-same"))
+        self.assertEqual((actual / "thumbs" / pl.MARKER_NAME).read_bytes(), marker)
 
 
 DEVICE_NAMES = ("CONIN$", "conout$", "NUL .txt", "COM1 .jpg", "aux  .x", "LPT\u00b9 .a")
@@ -599,6 +629,8 @@ class TestLibraryMoveNamesTheDefaultThumbnailFolder(MoveCase):
 class TestTheCompletionLogGivesNoRemovalAdvice(LegacyCase):
     """Review 4: leaving a rejected folder never advises removing it (it
     may be the folder moved to under another spelling)."""
+
+    network = True
 
     async def test_moving_away_from_a_rejected_folder(self):
         self.use_legacy()

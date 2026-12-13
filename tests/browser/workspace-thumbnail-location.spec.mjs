@@ -127,6 +127,20 @@ test('with no folder listed the row names the variable and offers the default on
     await expect(row.getByRole('button', { name: 'Review move…' })).toHaveAttribute('aria-disabled', 'false');
 });
 
+test('a custom folder from an earlier version keeps working and can be left (#685 round 7)', async ({ page, request }) => {
+    const set = await request.post('/__test__/thumbnail-location', { data: { mode: 'kept' } });
+    expect((await set.json()).available).toBe(true);
+    await openSources(page);
+    const row = block(page);
+    await expect(page.locator('#unavailable-notice')).toHaveCount(0);
+    await expect(row.locator('#location-status')).toHaveText(/^Now: one folder, .*thumbs\. It is outside the allowed folders and keeps working\. To choose it again after moving away, list the folder that holds it in PROMPT_MANAGER_THUMBNAIL_ROOTS and restart ComfyUI\.$/);
+    await row.getByRole('radio', { name: /Inside each source/ }).check();
+    const planned = page.waitForResponse(response => response.url().endsWith('/thumbnails/plan'));
+    await row.getByRole('button', { name: 'Review move…' }).click();
+    expect((await planned).status()).toBe(200);
+    await expect(dialog(page)).toContainText('Nothing. The old folder is not an allowed folder, so it is left in place as it is.');
+});
+
 test('an unplugged folder shows the notice and Recreate folder brings it back', async ({ page, request }) => {
     await expect(await request.post('/__test__/thumbnail-location', { data: { mode: 'folder' } })).toBeOK();
     const removed = await request.post('/__test__/thumbnail-folder/remove');

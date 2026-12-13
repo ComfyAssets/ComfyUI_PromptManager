@@ -31,11 +31,19 @@ from py.config import PromptManagerConfig  # noqa: E402
 try:
     from tests.test_api_images import make_png
     from tests.test_thumbnail_move import PLAN, START, MoveCase
-    from tests.thumbnail_roots_fixture import allow_thumbnail_parents, roots_for
+    from tests.thumbnail_roots_fixture import (
+        allow_thumbnail_parents,
+        on_mapped_drive,
+        roots_for,
+    )
 except ImportError:  # discovered with tests/ as the top-level directory
     from test_api_images import make_png
     from test_thumbnail_move import PLAN, START, MoveCase
-    from thumbnail_roots_fixture import allow_thumbnail_parents, roots_for
+    from thumbnail_roots_fixture import (
+        allow_thumbnail_parents,
+        on_mapped_drive,
+        roots_for,
+    )
 
 RECREATE = "/prompt_manager/images/thumbnails/location/recreate"
 ADOPT = "/prompt_manager/images/thumbnails/location/adopt"
@@ -811,8 +819,11 @@ class TestNetworkShareRoots(TempCase):
 
 
 class TestFolderNotAllowedAtStartup(ConfinedMoveCase):
-    """Existing installs: a configured folder outside the allowed folders is
-    ``not-allowed``; switching away leaves it untouched."""
+    """Existing installs: a configured network folder (here a mapped drive)
+    is ``not-allowed``; switching away leaves it untouched. A local one is
+    kept (round 7, ``TestAKeptFolderAtStartup``)."""
+
+    network = True
 
     async def asyncSetUp(self):
         await super().asyncSetUp()
@@ -831,6 +842,8 @@ class TestFolderNotAllowedAtStartup(ConfinedMoveCase):
             "cleanup": [{"from": "folder", "folder": str(self.legacy), "stores": []}],
         }
         self.snapshot = self.files_of(self.legacy)
+        if self.network:
+            on_mapped_drive(self, self.legacy)
 
     def files_of(self, folder):
         return {
@@ -854,9 +867,7 @@ class TestFolderNotAllowedAtStartup(ConfinedMoveCase):
         with self.assertLogs("prompt_manager", "WARNING") as logs:
             location = self.start_with_legacy()
         self.assertEqual((location.available, location.problem), (False, "not-allowed"))
-        self.assertTrue(
-            any(thumbnail_roots.ROOTS_ENV in line for line in logs.output), logs
-        )
+        self.assertTrue(any("network share" in line for line in logs.output), logs)
         resp = await self.client.get("/prompt_manager/settings")
         payload = (await resp.json())["thumbnail_location"]
         self.assertEqual(payload["problem"], "not-allowed")
@@ -887,6 +898,28 @@ class TestFolderNotAllowedAtStartup(ConfinedMoveCase):
                 cleanup = self.config()["thumbnails"]["location"]["cleanup"]
                 self.assertEqual(cleanup, [])
                 self.start_with_legacy()
+
+
+class TestAKeptFolderAtStartup(TestFolderNotAllowedAtStartup):
+    """Round 7 (maintainer ruling 2026-12-13): the same folder on a local
+    drive keeps working; switching away still leaves it in place."""
+
+    network = False
+
+    async def test_the_folder_is_not_allowed_and_system_says_how_to_fix_it(self):
+        """Replaces the network case: the kept folder is in use."""
+        location = self.start_with_legacy()
+        self.assertEqual((location.available, location.problem), (True, None))
+        resp = await self.client.get("/prompt_manager/settings")
+        payload = (await resp.json())["thumbnail_location"]
+        self.assertEqual(
+            (payload["problem"], payload["kept"], payload["root"]),
+            (None, True, None),
+        )
+        self.assertEqual(payload["path"], str(self.legacy))
+        # Use this folder works on the folder in force.
+        resp = await self.post(ADOPT)
+        self.assertEqual(resp.status, 200, await resp.text())
 
 
 class TestSettingsPayload(ConfinedMoveCase):

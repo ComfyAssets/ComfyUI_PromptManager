@@ -127,15 +127,27 @@ test('the notice says why the folder is unavailable', async () => {
     assert.match(noticeText({ ...FOLDER, problem: null }), /is being checked/);
     // #685: why a folder is not allowed and how to fix it, a network folder in its own words.
     const refused = noticeText({ ...FOLDER, path: 'D:\\Old\\thumbs', problem: 'not-allowed' });
-    assert.match(refused, /^D:\\Old\\thumbs is not in a folder allowed to hold thumbnails\. A security update/);
+    // Round 7: a local folder that is not allowed is a link or not a plain folder (a plain one is kept).
+    assert.match(refused, /^D:\\Old\\thumbs can’t hold thumbnails: it is a link, on a network share \(mapped drives included\) or not a plain local folder\. A security update/);
     assert.match(refused, /A security update limits where thumbnails may be kept\./);
-    assert.match(refused, /If the folder is otherwise fine, list the folder that holds it in PROMPT_MANAGER_THUMBNAIL_ROOTS/);
-    assert.match(refused, /cannot help a folder that is a link, one on a network share \(mapped drives included\) or one whose name is longer than 64 characters/);
+    assert.match(refused, /Change the location to the default folder or inside each source\.$/);
+    assert.doesNotMatch(refused, /PROMPT_MANAGER_THUMBNAIL_ROOTS/);
     for (const path of ['\\\\nas\\share\\thumbs', '//nas/share/thumbs']) {
         const text = noticeText({ ...FOLDER, path, problem: 'not-allowed' });
         assert.match(text, /is on a network share\. A security update/);
         assert.match(text, /can’t be kept on a network share: change the location/);
     }
+});
+
+test('a kept folder is in use and says how to choose it again (#685 round 7)', async () => {
+    const { statusText, choiceChanged, KEPT } = await locationModule;
+    const kept = { ...FOLDER, path: 'D:\\Old\\thumbs', root: null, name: null, kept: true };
+    assert.equal(statusText(kept), `Now: one folder, D:\\Old\\thumbs. ${KEPT}`);
+    assert.match(KEPT, /^It is outside the allowed folders and keeps working\. To choose it again after moving away, list the folder that holds it in PROMPT_MANAGER_THUMBNAIL_ROOTS and restart ComfyUI\.$/);
+    assert.doesNotMatch(statusText(FOLDER), /outside the allowed folders/);
+    // Any valid choice moves away from it; nothing chooses it again.
+    assert.equal(choiceChanged(kept, { mode: 'folder', root: 'default' }), true);
+    assert.equal(choiceChanged(kept, { mode: 'source' }), true);
 });
 
 test('sizes are written as the server writes them', async () => {

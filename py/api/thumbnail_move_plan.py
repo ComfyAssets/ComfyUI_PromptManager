@@ -267,6 +267,15 @@ class MovePlan:
     # Whether the folder moved away from passed the allowed-folder rule; a
     # folder that did not is never written to or removed from (#685).
     old_trusted: bool = False
+    # Whether that folder is the kept folder (round 7): read like a trusted
+    # one, but never removed from (it is outside the allowed folders).
+    old_kept: bool = False
+
+    @property
+    def leaves_old_folder(self):
+        """Whether the old folder is left in place: one not trusted, or the
+        kept folder. Nothing in it is removed (#685)."""
+        return self.from_folder and (not self.old_trusted or self.old_kept)
 
     @property
     def to_folder(self):
@@ -511,6 +520,7 @@ class ThumbnailMovePlanMixin:
             confirm_required=bool(target_path) and not target_default,
             target_resolved=resolved if target_path else None,
             old_trusted=old_trusted,
+            old_kept=old_trusted and preview_store.is_kept(),
         )
         return plan, self._plan_payload(plan, location)
 
@@ -594,7 +604,7 @@ class ThumbnailMovePlanMixin:
                 "available": location.available,
                 # The move's cleanup decision (#685): a folder that is not
                 # allowed is left in place, nothing in it is removed.
-                "left_in_place": plan.from_folder and not plan.old_trusted,
+                "left_in_place": plan.leaves_old_folder,
             },
             "to": {
                 "mode": plan.target["mode"],

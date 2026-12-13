@@ -142,13 +142,17 @@ class ThumbnailLocationMixin:
         if location.problem == preview_store.NOT_ALLOWED:
             self.logger.warning(
                 "A security update limits where thumbnails may be kept: the "
-                f"thumbnail folder {location.path} is not an allowed folder, so "
-                "originals are shown and nothing is written there. Network "
-                "shares, mapped drives included, can't hold thumbnails. List its "
-                "parent folder in "
-                f"{thumbnail_roots.ROOTS_ENV} and restart, or move the "
-                "thumbnails to the default folder or inside each source "
-                "(System › Sources & scans)."
+                f"thumbnail folder {location.path} can't hold thumbnails (a "
+                "network share, mapped drives included, a link, or not a plain "
+                "local folder), so originals are shown and nothing is written "
+                "there. Move the thumbnails to the default folder or inside "
+                "each source (System › Sources & scans)."
+            )
+        elif preview_store.is_kept():
+            self.logger.info(
+                f"The thumbnail folder {location.path} is outside the allowed "
+                "folders and keeps working. To choose it again after moving "
+                f"away, list the folder that holds it in {thumbnail_roots.ROOTS_ENV}."
             )
         elif location.mode == preview_store.FOLDER_MODE and not location.available:
             self.logger.warning(
@@ -192,4 +196,6 @@ def _roots_payload(location):
         "roots_env": thumbnail_roots.ROOTS_ENV,
         "root": root,
         "name": name,
+        # A custom folder from an earlier version, kept working (round 7).
+        "kept": preview_store.is_kept(),
     }

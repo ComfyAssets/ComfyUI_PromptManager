@@ -6100,12 +6100,24 @@ anywhere else. The setting is `thumbnails.location` in config.json, and only the
   that is not allowed and any path that resolves outside it. Network paths (a drive part starting with two
   separators either way, or `\\?\UNC\`) are refused from their text on every OS: in requests, roots and
   config.json. The plan, move and prune start, Recreate and Use this folder need a same-origin JSON request (403
-  `not-same-origin`, 415 `unsupported-media-type`), as "Show in folder" does. A configured folder that is not
-  allowed (config.json was written by a move any caller could steer) is `not-allowed` at startup: unavailable,
-  originals shown, nothing read, written or removed there, Recreate and Use this folder refused; moving away
-  leaves it untouched, names it in the job's log and reports "the old folder was left in place". Tests:
-  `tests/test_thumbnail_confinement.py` and `tests/test_thumbnail_rejected_folder.py`; other tests list their temp
-  folders with `tests/thumbnail_roots_fixture.py` and send the page's Origin with `same_origin`.
+  `not-same-origin`, 415 `unsupported-media-type`), as "Show in folder" does. A configured folder on a network
+  share (spelling or resolved path, mapped drives included), or one that is a link or fails the form rules, is
+  `not-allowed` at startup: unavailable, originals shown, nothing read, written or removed there, Recreate and
+  Use this folder refused; moving away leaves it untouched, names it in the job's log and reports "the old folder
+  was left in place". Tests: `tests/test_thumbnail_confinement.py` and `tests/test_thumbnail_rejected_folder.py`
+  (their rejected folder is a mocked mapped drive, `on_mapped_drive`); other tests list their temp folders with
+  `tests/thumbnail_roots_fixture.py` and send the page's Origin with `same_origin`.
+
+  The kept folder (#685 round 7, maintainer ruling 2026-12-13): any other local folder in config.json that is not
+  allowed keeps working, because no request can store a path any more. `preview_location.settle_in_force` records
+  the setting in force at its first check (from `preview_store` only, never a request; per `configure` epoch, so
+  a probe check that ends after the setting changed records nothing that counts): an allowed folder stays
+  judged by the rule (one that stops being allowed is not kept), a kept one must keep resolving where it did, or
+  it becomes `not-allowed`. `require_allowed` (`usable_folder`) accepts it for reads and writes, and the startup,
+  recreate and adopt checks for the folder in force; a move's target never (`allowed_folder` only), so a request
+  can neither name it nor return to it once the setting moved away. Moving away copies its thumbnails and removes
+  nothing there (`plan.leaves_old_folder`, "the old folder was left in place"). GET /settings marks it
+  `kept: true`; System adds one line under the row. Tests: `tests/test_thumbnail_kept_folder.py`.
 
   Review round 2 (#685):
   - The rule refuses a folder that is a link, junction or reparse point before following it; checks a listed root
@@ -6198,7 +6210,9 @@ Beyond the concept, against the approved static mock `docs/egm/post-3.4.1/320-mo
     the folder.
   - The status line is "Now: inside each source." or "Now: one folder, <path>.". It does not show the mock's
     "(3 sources, 8,512 thumbnails)" counts, because counting means walking every preview on each view. It says
-    "Using the default folder next to your library." and names old copies that wait to be removed.
+    "Using the default folder next to your library." and names old copies that wait to be removed. For a kept
+    folder (#685 round 7) it adds "It is outside the allowed folders and keeps working. To choose it again after
+    moving away, list the folder that holds it in PROMPT_MANAGER_THUMBNAIL_ROOTS and restart ComfyUI."
 - D197: the Move thumbnails review uses the shared review.
   - A grid value may be a lead sentence with a list (`[lead, items]`).
   - Sources no longer listed appear under "Removed after the move", where the mock has a "Not moved" row
@@ -6212,8 +6226,9 @@ Beyond the concept, against the approved static mock `docs/egm/post-3.4.1/320-mo
 - D199: the unavailable notice on Overview and Sources & scans.
   - Recreate folder appears for a missing folder, after a confirmation.
   - Use this folder appears for another folder's marker.
-  - A folder that is not allowed (#685) says so and how to fix it (list its parent and restart, or change the
-    location); a network folder can only change location (no share, mapped drives included).
+  - A folder that is not allowed (#685: a network share, mapped drives included, a link, or not a plain local
+    folder) says so and to change the location. A kept local folder (round 7) shows no notice: the status line
+    says it is outside the allowed folders, keeps working, and how to make it selectable again.
   - Change location focuses the row; on Overview it opens Sources & scans.
 - D200: Thumbnail maintenance's "Remove thumbnails of removed sources" scope, with the plan line and a grid of
   key folders.

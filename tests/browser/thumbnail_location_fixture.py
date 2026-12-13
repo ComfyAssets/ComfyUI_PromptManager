@@ -5,7 +5,9 @@ thumbnails job lands, so page tests set it here, inside the server's root:
 
 - ``POST /__test__/thumbnail-location`` ``{"mode": "folder"}`` (or
   ``"source"``): previews live in ``<root>/thumbs/<key>`` from now on (a new
-  folder with Prompt Manager's marker).
+  folder with Prompt Manager's marker). ``{"mode": "kept"}``: the same folder
+  with no root listed, as a custom folder set under an earlier version (kept
+  working, #685 round 7).
 - ``GET /__test__/thumbnail-files``: the preview files in the thumbnail
   folder and whether any source grew a ``thumbnails/`` folder.
 - ``POST /__test__/thumbnail-folder/remove``: the thumbnail folder goes, as
@@ -81,6 +83,8 @@ def register_thumbnail_location_commands(
             return {"mode": "source"}
         folder.mkdir()
         marker_id = preview_location.init_folder(str(folder), created_by_pm=True)
+        if mode == "kept":  # its parent is no longer listed
+            thumbnail_roots.set_roots(())
         location = preview_store.configure(
             {
                 "mode": "folder",
@@ -95,7 +99,7 @@ def register_thumbnail_location_commands(
     async def set_location(request: web.Request) -> web.Response:
         data = await request.json()
         mode = data.get("mode") if isinstance(data, dict) else None
-        if mode not in ("source", "folder"):
+        if mode not in ("source", "folder", "kept"):
             raise web.HTTPBadRequest()
         return web.json_response(await api._run_in_executor(use, mode))
 
