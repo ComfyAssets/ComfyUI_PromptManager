@@ -17,7 +17,7 @@ These changes were made at the request of the Comfy Registry security review.
 
 ### Upgrading
 
-- Only installs whose Thumbnail location is "One folder" with a path you typed are affected. That folder is not used until you allow it, and System says so; images show their originals meanwhile. Either list the folder that holds it in `PROMPT_MANAGER_THUMBNAIL_ROOTS` and restart ComfyUI (the README shows how on Windows, Linux, systemd and Docker), or switch to the default folder or "Inside each source" in System › Sources & scans; thumbnails are then made again and the old folder is left as it is.
+- Mainly installs whose Thumbnail location is "One folder" with a path you typed are affected. That folder is not used until you allow it, and System says so; images show their originals meanwhile. Either list the folder that holds it in `PROMPT_MANAGER_THUMBNAIL_ROOTS` and restart ComfyUI (the README shows how on Windows, Linux, systemd and Docker), or switch to the default folder or "Inside each source" in System › Sources & scans; thumbnails are then made again and the old folder is left as it is. A default folder can be affected too: after Move library, the default folder under the old data folder is no longer the default, so switch to the new default folder or "Inside each source".
 - A folder on a network share, mapped drives included, can't be allowed: switch to the default folder or to a folder on a local drive.
 
 ## v3.8.0 (Old pages removed, Tag cleanup, AVIF)

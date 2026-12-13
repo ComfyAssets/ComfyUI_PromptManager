@@ -208,4 +208,9 @@ test('Move library says where thumbnails kept in one folder stay', async () => {
     assert.equal(reviewGrid(base).some(([term]) => term === 'Thumbnails'), false);
     const rows = Object.fromEntries(reviewGrid({ ...base, thumbnails_folder: '/data/thumbnails' }));
     assert.equal(rows.Thumbnails, 'Stay in /data/thumbnails. Move them in System › Sources & scans.');
+    // #685 round 4: the default folder under the old data folder stops being the default.
+    const moved = Object.fromEntries(reviewGrid({ ...base, thumbnails_folder: '/data/thumbnails',
+        thumbnails_default: true }));
+    assert.match(moved.Thumbnails, /^Stay in \/data\/thumbnails, which stops being the default folder/);
+    assert.match(moved.Thumbnails, /new default folder or "Inside each source"/);
 });

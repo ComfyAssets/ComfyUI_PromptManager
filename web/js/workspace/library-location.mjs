@@ -87,6 +87,17 @@ export function locationDescription(location) {
     return parts.join(' ');
 }
 
+/** Where thumbnails kept in one folder stay; the default folder under the old data folder stops being the
+ * default after the move (#685), so it may no longer be usable. */
+function thumbnailsText(location) {
+    if (location.thumbnails_default === true) {
+        return `Stay in ${location.thumbnails_folder}, which stops being the default folder after the move, so `
+            + 'thumbnails may no longer be shown from it. Afterwards, switch to the new default folder or "Inside each '
+            + 'source" in System › Sources & scans.';
+    }
+    return `Stay in ${location.thumbnails_folder}. Move them in System › Sources & scans.`;
+}
+
 /** The review's `[term, value]` rows. */
 export function reviewGrid(location) {
     return [
@@ -99,7 +110,7 @@ export function reviewGrid(location) {
         ['Old files', 'Renamed *.moved-to-…, never deleted'],
         // #320 D201: previews kept in one folder do not move with the library (D8A).
         ...(typeof location.thumbnails_folder === 'string' && location.thumbnails_folder
-            ? [['Thumbnails', `Stay in ${location.thumbnails_folder}. Move them in System › Sources & scans.`]] : []),
+            ? [['Thumbnails', thumbnailsText(location)]] : []),
     ];
 }
 

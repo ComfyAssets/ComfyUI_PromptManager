@@ -83,6 +83,20 @@ def _thumbnail_folder():
     return setting.path if setting.mode == preview_store.FOLDER_MODE else None
 
 
+def _thumbnail_folder_is_default():
+    """Whether the thumbnail folder in use is the default folder under the
+    data folder (#685 round 4): moving the library ends its default status.
+    Compared by text, nothing is looked at."""
+    from . import preview_location
+
+    folder = _thumbnail_folder()
+    default = preview_location.default_folder()
+    if not folder or not default:
+        return False
+    fold = os.path.normcase
+    return fold(os.path.abspath(folder)) == fold(os.path.abspath(default))
+
+
 def _inside_thumbnail_folder(path):
     """Whether *path* lies in the thumbnail folder in use (#320)."""
     from . import preview_store
@@ -244,6 +258,7 @@ class LibraryLocationRoutesMixin:
             "size_bytes": size,
             # #320 D201: thumbnails kept in one folder stay there (D8A).
             "thumbnails_folder": _thumbnail_folder(),
+            "thumbnails_default": _thumbnail_folder_is_default(),
         }
 
     # The node folder (tests point it at a temp tree).

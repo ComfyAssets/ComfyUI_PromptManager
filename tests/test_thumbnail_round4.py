@@ -488,5 +488,24 @@ class TestRootSpellingAndOutages(MoveCase):
         self.assertTrue(preview_store.refresh())
 
 
+class TestLibraryMoveNamesTheDefaultThumbnailFolder(MoveCase):
+    """Item 8: the library move review says when the thumbnail folder in use
+    is the default one under the data folder that moves."""
+
+    def test_the_default_folder_is_flagged_by_text(self):
+        from py.api import library_location
+
+        self.assertFalse(library_location._thumbnail_folder_is_default())
+        default = pl.default_folder()
+        preview_store.configure(
+            {"mode": "folder", "path": default, "id": "x"}, check=False
+        )
+        self.assertTrue(library_location._thumbnail_folder_is_default())
+        preview_store.configure(
+            {"mode": "folder", "path": str(self.folder), "id": "x"}, check=False
+        )
+        self.assertFalse(library_location._thumbnail_folder_is_default())
+
+
 if __name__ == "__main__":
     unittest.main()
