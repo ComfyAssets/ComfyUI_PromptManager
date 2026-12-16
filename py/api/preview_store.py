@@ -446,13 +446,20 @@ def _set_state(parsed, available, problem, marker, order):
             _key_cache.clear()
 
 
-def note_failure():
+def note_failure(parsed=None):
     """A store call failed or stalled: unreachable until the probe finds the
-    folder again (requests do no store I/O meanwhile)."""
+    folder again (requests do no store I/O meanwhile). *parsed* is the
+    setting the call started under (#690): a failure from a setting no
+    longer in force is ignored, so it never marks a newly configured folder
+    unreachable."""
     global _available, _problem
-    if _parsed.mode != FOLDER_MODE:
+    if parsed is None:
+        parsed = _parsed
+    if parsed.mode != FOLDER_MODE:
         return
     with _state_lock:
+        if _parsed is not parsed:
+            return  # the setting changed meanwhile
         _available, _problem = False, "unreachable"
     _probe.wake()
 
@@ -461,8 +468,10 @@ def note_failure():
 def store_io():
     """Around a store call in folder mode: an I/O error (other than a file
     that is not there, or one already there) or a call over IO_BUDGET marks
-    the folder unreachable."""
-    if _parsed.mode != FOLDER_MODE:
+    the folder unreachable. The call is bound to the setting it started
+    under (#690)."""
+    parsed = _parsed
+    if parsed.mode != FOLDER_MODE:
         yield
         return
     started = _clock()
@@ -474,11 +483,11 @@ def store_io():
         if not isinstance(
             error, (FileNotFoundError, NotADirectoryError, FileExistsError)
         ):
-            note_failure()
+            note_failure(parsed)
         raise
     finally:
         if _clock() - started > IO_BUDGET:
-            note_failure()
+            note_failure(parsed)
 
 
 class _Probe:
@@ -752,6 +761,7 @@ def may_write(path, location=None):
     lexically and resolved, and no link, junction or reparse point sits
     anywhere from the key folder down to it (the file itself included).
     """
+    parsed = _parsed
     location = location or current()
     if location.mode == SOURCE_MODE:
         return True
@@ -771,7 +781,7 @@ def may_write(path, location=None):
     try:
         return _no_link_below(store, path)
     except OSError:
-        note_failure()
+        note_failure(parsed)
         return False
 
 
@@ -781,6 +791,7 @@ def make_parent(dst, location=None):
     and only while it holds this install's marker (an unplugged drive or an
     unmounted mount point raises FileNotFoundError); a *dst* that does not
     pass ``may_write`` raises PermissionError."""
+    parsed = _parsed
     location = location or current()
     dst = Path(dst)
     if location.mode == SOURCE_MODE or not location.path:
@@ -796,8 +807,8 @@ def make_parent(dst, location=None):
             marker = preview_location.read_marker(str(folder))
         except preview_location.NotAllowed:
             marker = None
-        if marker is None or marker.get("id") != _parsed.id:
-            note_failure()
+        if marker is None or marker.get("id") != parsed.id:
+            note_failure(parsed)
             raise FileNotFoundError(errno.ENOENT, "thumbnail folder unavailable")
         if not may_write(dst, location):
             raise PermissionError(errno.EACCES, "outside the thumbnail folder")
